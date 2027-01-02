@@ -53,3 +53,18 @@ _Code_: `Setting`
 Ce qui suffit à rejouer une partie à l'identique avec le même code : la graine, la fréquence des ticks, les réglages, leurs changements et les actions.
 _Avoid_: enregistrement, sauvegarde
 _Code_: `Replay`
+
+**Moment** :
+L'état de la partie d'où partent toutes les versions d'une demande.
+_Avoid_: point de reprise, instantané
+_Code_: `Moment`
+
+**Demande** :
+Ce que l'humain dit d'un objet qu'il désigne dans la partie, avec l'objet, ses réglages, son histoire et le replay jusqu'à la pause.
+_Avoid_: retour, ticket, commentaire
+_Code_: `Request`
+
+**Version** :
+Une réponse jouable de l'agent à une demande : le même moment, avec d'autres réglages.
+_Avoid_: variante, proposition
+_Code_: `Version`

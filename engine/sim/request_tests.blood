@@ -1,0 +1,142 @@
+namespace sim
+
+priv fn code(outcome: Result<(), Failure>) -> str {
+    match outcome {
+        .Ok(_) => "ok"
+        .Err(failure) => failure.code.clone()
+    }
+}
+
+test "a request is pending, then delivered, answered and closed by a choice" {
+    let request = Request.new(1)
+    assert request.state == .Pending
+    assert code(request.choose()) == "request_unanswered"
+    assert code(request.deliver()) == "ok"
+    assert request.state == .Delivered
+    assert code(request.deliver()) == "request_not_pending"
+    assert code(request.answer()) == "ok"
+    assert request.state == .Answered
+    assert code(request.choose()) == "ok"
+    assert request.state == .Closed
+}
+
+test "an answered or closed request refuses any answer, and a closed one any change" {
+    let request = Request.new(1)
+    // `send` nomme la demande : il n'attend pas que `wait` l'ait remise.
+    assert code(request.answer()) == "ok"
+    assert code(request.answer()) == "request_answered"
+    assert code(request.deliver()) == "request_not_pending"
+    assert code(request.abandon()) == "ok"
+    assert code(request.answer()) == "request_closed"
+    assert code(request.choose()) == "request_closed"
+    assert code(request.abandon()) == "request_closed"
+    assert code(request.deliver()) == "request_closed"
+    assert request.state == .Closed
+}
+
+priv fn live_at(ticks_per_second: u32, ticks: u64) -> Replay {
+    Replay { seed: 7, ticks_per_second, settings: "sonde.pas = 1", changes: [], actions: [HeldAction { ticks, action: Action { x: 0, y: 0 } }] }
+}
+
+test "the moment is 2.5 seconds before the pause at any frequency, or the start" {
+    assert moment_tick(live_at(60, 600)) == 450
+    assert moment_tick(live_at(30, 600)) == 525
+    assert moment_tick(live_at(120, 600)) == 300
+    assert moment_tick(live_at(60, 150)) == 0
+    assert moment_tick(live_at(60, 20)) == 0
+}
+
+test "a kept version replaces what follows the moment and replays with the same hash; the source stays intact" {
+    // Le pas 1 laisse le curseur sous la fin de la partie pendant les 200 ticks.
+    let source = match Replayable.start(Probe {}, 7, "sonde.pas = 1") {
+        .Ok(live) => live
+        .Err(_) => { assert false; return }
+    }
+    let hashes: Vec<u64> = []
+    for i in 0..200 {
+        if i == 10 || i == 180 {
+            let step: u64 = if i == 10 { 2 } else { 3 }
+            assert source.change(Probe {}, "sonde.pas = $step") is .Ok(_)
+        }
+        source.advance(Probe {}, Action { x: if i < 5 || i == 199 { ONE } else { 0 }, y: 0 })
+        hashes.push(hash(source.playthrough))
+    }
+    let before = std.json.encode(source.replay)
+    let .Ok(moment) = Moment.before_pause(Probe {}, source.replay) else { assert false; return }
+    let .Ok(kept) = moment.play_version(Probe {}, "sonde.pas = 4") else { assert false; return }
+    let .Ok(other) = moment.play_version(Probe {}, "sonde.pas = 5") else { assert false; return }
+    // Chaque version part d'une copie : jouer l'une ne touche ni au moment ni aux autres.
+    other.advance(Probe {}, Action { x: ONE, y: 0 })
+    assert moment.playthrough.tick == 50
+    assert moment.replay.changes.len() == 1
+    assert other.playthrough.settings.get("sonde.pas") == 5
+    assert kept.playthrough.tick == 50
+    assert kept.playthrough.settings.get("sonde.pas") == 4
+    // Avant le moment, la partie est celle qui a été jouée ; sa suite disparaît.
+    assert kept.replay.changes.len() == 2
+    assert kept.replay.changes[1].tick == 50
+    assert kept.replay.changes[1].settings == "sonde.pas = 4"
+    kept.advance(Probe {}, Action { x: ONE, y: 0 })
+    assert kept.playthrough.state.x == source.playthrough.state.x - 3 + 4
+    let .Ok(again) = replayed(Probe {}, kept.replay, std.u64.MAX, |_p: Playthrough<ProbeState>| {}) else { assert false; return }
+    assert hash(again.playthrough) == hash(kept.playthrough)
+    assert std.json.encode(source.replay) == before
+}
+
+priv fn versions_of(json: str) -> str {
+    let declared: Vec<Setting> = [
+        Setting { path: "sonde.pas", kind: .Int, min: 1, max: 9 }
+        Setting { path: "sonde.vitesse", kind: .Decimal, min: ONE / 2, max: 20 * ONE }
+    ]
+    match read_versions(declared, "[sonde]\npas = 1\nvitesse = 1.0\n", json) {
+        .Ok(versions) => {
+            let names: Vec<str> = []
+            for version in versions { names.push(version.name.clone()) }
+            std.text.join(names, ",")
+        }
+        .Err(failure) => {
+            assert failure.code == "invalid_versions"
+            failure.message.clone()
+        }
+    }
+}
+
+priv fn version_json(name: str, settings: str) -> str { "{\"name\":\"$name\",\"settings\":{$settings}}" }
+
+test "an answer holds two or three named versions" {
+    let a = version_json("A", "\"sonde.pas\":2")
+    let b = version_json("B", "\"sonde.vitesse\":2.5")
+    let c = version_json("C", "\"sonde.vitesse\":3,\"sonde.pas\":9")
+    assert versions_of("[$a,$b]") == "A,B"
+    assert versions_of("[$a,$b,$c]") == "A,B,C"
+    let count = "une réponse a deux ou trois versions, reçu"
+    assert versions_of("[]") == "$count 0"
+    assert versions_of("[$a]") == "$count 1"
+    assert versions_of("[$a,$b,$c,$a]") == "$count 4"
+    let blank = version_json(" ", "\"sonde.pas\":2")
+    assert versions_of("[$a,$blank]") == "version 2 : nom manquant"
+    // Les erreurs de ses réglages viennent avec.
+    let nameless = version_json("", "\"sonde.pas\":99999999999999999999,\"sonde.vitesse\":99")
+    assert versions_of("[$a,$nameless]") == std.text.join([
+        "version 2 : nom manquant"
+        "version 2 : sonde.pas : valeur refusée, attendu un entier de 1 à 9"
+        "version 2 : sonde.vitesse : valeur refusée, attendu un nombre de 0.5 à 20"
+    ], "\n")
+    assert versions_of("[{\"settings\":{}}]").starts_with("versions illisibles")
+    assert versions_of("nope").starts_with("versions illisibles")
+}
+
+test "one invalid version refuses them all, with every error" {
+    let good = version_json("Bon", "\"sonde.pas\":2")
+    let bad = version_json("Vif", "\"sonde.pas\":2.0,\"sonde.vitesse\":99,\"sonde.autre\":1,\"sonde\":{}")
+    let text = version_json("Mou", "\"sonde.pas\":\"3\",\"sonde.vitesse\":null")
+    let known = "attendu l'un de : sonde.pas, sonde.vitesse"
+    assert versions_of("[$good,$bad,$text]") == std.text.join([
+        "Vif : sonde.autre : réglage inconnu, $known"
+        "Vif : sonde : réglage inconnu, $known"
+        "Vif : sonde.pas : valeur refusée, attendu un entier de 1 à 9"
+        "Vif : sonde.vitesse : valeur refusée, attendu un nombre de 0.5 à 20"
+        "Mou : sonde.pas : valeur refusée, attendu un entier de 1 à 9"
+        "Mou : sonde.vitesse : valeur refusée, attendu un nombre de 0.5 à 20"
+    ], "\n")
+}

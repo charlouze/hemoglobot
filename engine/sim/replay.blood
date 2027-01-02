@@ -69,6 +69,13 @@ pub fn Replayable.change<S: std.Storable, G: Game<S>>(mut live: Replayable<S>, g
     .Ok(true)
 }
 
+/// Les ticks qu'ont duré ses actions, c'est-à-dire la partie.
+pub fn Replay.ticks(replay: Replay) -> u64 {
+    let ticks: u64 = 0
+    for held in replay.actions { ticks = ticks.saturating_add(held.ticks) }
+    ticks
+}
+
 priv fn invalid_replay(message: str) -> Failure { Failure { code: "invalid_replay", message: message.clone() } }
 
 /// Les événements qui concernent un objet, depuis celui qui l'a créé.
@@ -97,8 +104,7 @@ pub fn read_replay<S, G: Game<S>>(game: G, text: str) -> Result<Replay, Failure>
             "ce replay va à ${replay.ticks_per_second} ticks par seconde, le jeu à ${game.ticks_per_second()}",
         ))
     }
-    let ticks: u64 = 0
-    for held in replay.actions { ticks = ticks.saturating_add(held.ticks) }
+    let ticks = replay.ticks()
     let previous: u64 = 0
     let texts: Vec<str> = [replay.settings.clone()]
     for change in replay.changes {

@@ -45,6 +45,18 @@ priv fn declaration_index(declared: Vec<Setting>, path: str) -> Option<u64> {
     .None
 }
 
+// Certains éditeurs ouvrent le fichier par une marque d'ordre des octets, invisible au créateur.
+priv const BOM: str = "\u{FEFF}"
+
+priv fn without_bom(text: str) -> str {
+    if text.starts_with(BOM) { text[BOM.len()..text.len()].clone() } else { text.clone() }
+}
+
+priv fn unknown_setting(declared: Vec<Setting>, path: str) -> str {
+    let known: Vec<str> = [setting.path.clone() for setting in declared]
+    "$path : réglage inconnu, attendu l'un de : ${std.text.join(known, ", ")}"
+}
+
 priv struct Reading {
     values: Map<str, i32>
     refused: Vec<str>
@@ -72,18 +84,14 @@ priv fn read_table(declared: Vec<Setting>, prefix: str, entries: Vec<toml.Entry>
             read_table(declared, path, inner, mut reading)
             continue
         }
-        let known: Vec<str> = []
-        for setting in declared { known.push(setting.path.clone()) }
-        reading.problems.push("$path : réglage inconnu, attendu l'un de : ${std.text.join(known, ", ")}")
+        reading.problems.push(unknown_setting(declared, path))
     }
 }
 
 /// Lit les réglages déclarés par un jeu. Le texte doit les donner tous, et rien d'autre ; un refus
 /// nomme chaque réglage en cause.
 pub fn read_settings(declared: Vec<Setting>, text: str) -> Result<Settings, Failure> {
-    // Certains éditeurs ouvrent le fichier par une marque d'ordre des octets, invisible au créateur.
-    let bom = "\u{FEFF}"
-    let body = if text.starts_with(bom) { text[bom.len()..text.len()].clone() } else { text.clone() }
+    let body = without_bom(text)
     let document = toml.parse(body) catch {
         toml.Error { line, col, msg, .. } => return .Err(Failure {
             code: "invalid_toml",
@@ -108,4 +116,21 @@ pub fn read_settings(declared: Vec<Setting>, text: str) -> Result<Settings, Fail
         return .Err(Failure { code: "invalid_setting", message: std.text.join(reading.problems, "\n") })
     }
     .Ok(Settings { values })
+}
+
+/// Donne à un texte TOML de réglages ces valeurs, par leur chemin, sans toucher au reste.
+pub fn write_settings(text: str, values: Map<str, std.json.Value>) -> Result<str, Failure> {
+    let ops: Vec<toml.EditOp> = []
+    for path in values.keys_view() {
+        let .Some(value) = values.lookup(path) else { continue }
+        ops.push(.Set { path: path.clone(), raw_value: "$value", as_string: false })
+    }
+    let body = without_bom(text)
+    let edited = toml.edit(body, ops.view_of()) catch {
+        e => return .Err(Failure { code: "invalid_toml", message: "réglages impossibles à écrire : $e" })
+    }
+    // La marque retirée pour l'écriture revient.
+    let out = if body.len() < text.len() { BOM.clone() } else { "" }
+    out.push(edited)
+    .Ok(out)
 }
