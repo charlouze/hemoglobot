@@ -37,3 +37,21 @@ Les réglages d'un jeu s'écrivent en TOML, et le jeu les valide. Une valeur ref
 Sous `hglob dev`, un changement valide des réglages s'applique à la partie en cours dès le tick suivant, y compris aux objets déjà présents. Pendant une demande, il attend la reprise de la partie.
 
 Sous `hglob dev`, un changement invalide laisse à la partie ses derniers réglages valides, et la page montre l'erreur.
+
+## Montrer et dire
+
+Dans une partie en pause, l'humain désigne un objet, puis écrit dans la page ce qui ne va pas. La demande réunit sa phrase, l'objet, ses réglages, son histoire et le replay de la partie jusqu'à la pause.
+
+Une partie a une seule demande à la fois et reste en pause jusqu'au choix. L'humain peut abandonner la demande à tout instant : la partie reprend là où elle s'était arrêtée, avec les mêmes réglages.
+
+`hglob wait` attend une demande et la remet à l'agent. Une demande n'est remise qu'à un seul agent ; celle qui n'a pas trouvé d'agent à l'écoute est gardée pour le premier qui écoute, tant que `hglob dev` tourne.
+
+La page dit si aucun agent n'est à l'écoute, ou si un agent a reçu la demande.
+
+## Choisir
+
+`hglob send` répond à une demande par deux ou trois versions, chacune avec un nom et les réglages qu'elle change. Si l'une d'elles est invalide, aucune n'arrive à l'humain et l'agent reçoit les erreurs.
+
+Toutes les versions d'une demande partent du même moment : l'état de la partie 2,5 secondes avant la pause, ou son début si elle est plus courte.
+
+Quand l'humain garde une version, la partie continue depuis le point où il l'a jouée, et les réglages de cette version sont écrits dans ceux du jeu, dont les commentaires restent.

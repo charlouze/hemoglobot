@@ -106,3 +106,11 @@ test "a run refuses a replay it cannot read, and arguments a replay already fixe
     assert run_replay(replay, "--seed 1 --json").out.contains("\"code\":\"unknown_argument\"")
     assert run_replay(replay, "--actions [] --json").out.contains("\"code\":\"unknown_argument\"")
 }
+
+test "versions are checked against the settings at the pause, without playing anything" {
+    let good = "[{\"name\":\"A\",\"settings\":{\"sonde.pas\":2}},{\"name\":\"B\",\"settings\":{\"sonde.pas\":4}}]"
+    let reply = headless(Probe {}, ["--settings", "sonde.pas = 3", "--versions", good.clone(), "--json"], "")
+    assert reply.code == 0 && reply.out == "$good\n"
+    let bad = headless(Probe {}, ["--settings", "sonde.pas = 3", "--versions", "[]", "--json"], "")
+    assert bad.code == 1 && bad.out.contains("\"code\":\"invalid_versions\"")
+}

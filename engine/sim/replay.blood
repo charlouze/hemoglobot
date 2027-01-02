@@ -122,6 +122,19 @@ pub fn read_replay<S, G: Game<S>>(game: G, text: str) -> Result<Replay, Failure>
     .Ok(replay.clone())
 }
 
+/// Les réglages en cours là où s'arrête le replay, en texte TOML.
+pub fn Replay.current_settings(replay: Replay) -> str {
+    let last = replay.changes.len()
+    if last == 0 { replay.settings.clone() } else { replay.changes[last - 1].settings.clone() }
+}
+
+/// L'histoire d'un objet, tirée d'un rejeu entier ; vide si le replay est refusé.
+pub fn history_of<S: std.Storable, G: Game<S>>(game: G, source: Replay, object_id: u64) -> Vec<Event> {
+    let history = History { object_id, events: [] }
+    let _ = replayed(game, source, std.u64.MAX, |playthrough: Playthrough<S>| { history.follow(playthrough.events) })
+    history.events.clone()
+}
+
 /// Rejoue un replay depuis son début, au plus jusqu'au tick `up_to`. `seen` voit la partie au départ puis
 /// après chaque tick, avant tout changement de réglages fait à ce tick. Un replay coupé avant sa fin s'arrête
 /// au même point ; rejoué en entier, il reçoit aussi les changements faits après son dernier tick. La partie

@@ -2,7 +2,7 @@
 // Il faut node 22 au moins, blood et Chrome (`CHROME` donne son chemin s'il n'est pas `google-chrome`).
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { cp, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, cp, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { networkInterfaces, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -23,7 +23,8 @@ WebAssembly.instantiate = async (...args) => {
   const hg = (op, h, a, b, data, length, out, size) => {
     const result = game.hg(op, h, a, b, data, length, out, size);
     if (op === 0) Object.assign(probe, { starts: probe.starts + 1, seed: a, handle: result, actions: [], hashes: [] });
-    if (op === 1) probe.actions.push([a, b]);
+    // La partie qui avance est celle que sondent hash et replay.
+    if (op === 1) { probe.handle = h; probe.actions.push([a, b]); }
     if (op === 1 && location.search.includes('hashes')) probe.hashes.push(probe.hash());
     if (op === 2) probe.drawing = JSON.parse(new TextDecoder().decode(new Uint8Array(game.memory.buffer, out, Number(result))));
     return result;
@@ -597,5 +598,147 @@ test('a game hglob new creates runs, builds and plays as it is', async () => {
   await until(`probe.drawing.shapes[0].object_id !== ${target.object_id}`);
   await assertSameHash(copy, 'games/essai');
   await server.stop();
+  assert.deepEqual(errors, []);
+});
+
+// `hglob wait` ou `hglob send`, lancés à côté de la page comme par un agent.
+function agent(cwd, config, ...args) {
+  const child = spawn(hglob, [...args, '--json'], { cwd, env: { ...process.env, XDG_CONFIG_HOME: join(dir, config) } });
+  devs.add(child);
+  let out = '';
+  child.stdout.on('data', (chunk) => { out += chunk; });
+  const done = new Promise((resolve) => child.on('close', (code) => { devs.delete(child); resolve({ code, out: JSON.parse(out) }); }));
+  return { done, stop: () => child.kill() };
+}
+const box = (selector = '') => `document.querySelector("form${selector}")`;
+const shown = () => evaluate(`!${box()}.offsetHeight ? null : ${box(' [role=status]')}?.textContent ?? ''`);
+const saysBox = (text) => until(`${box(' [role=status]')}?.textContent.includes(${JSON.stringify(text)})`);
+async function pressBox(label) {
+  const at = await evaluate(`(() => { const b = [...document.querySelectorAll("form button")].find((b) => b.textContent === ${JSON.stringify(label)});
+    const r = b.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`);
+  await click(at);
+}
+// Met en pause, désigne Leuko et dit `phrase`.
+async function say(phrase) {
+  await press('KeyP', 80);
+  const leuko = await player();
+  await click(await onScreen(leuko.x, leuko.y));
+  await click(await evaluate(`(() => { const r = ${box(' input')}.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`));
+  await send('Input.insertText', { text: phrase });
+  await pressBox('Envoyer');
+}
+const state = () => evaluate('({ hash: probe.hash(), tick: probe.drawing.tick })');
+
+test('the whole loop: a request, versions played from the same moment, then one kept', async () => {
+  assert.doesNotMatch(await readFile(join(ROOT, site, 'index.html'), 'utf8'), /demandes|createElement\('form'\)/, 'rien de la boucle dans le jeu publié');
+  const original = (await readFile(join(ROOT, GAME, 'reglages.toml'), 'utf8')).replace(/^vie = 3(?= .*tirs)/m, 'vie = 1').replace(/^vie = 3 +#.*$/m, 'vie = 100');
+  const copy = await copyWith('loop', original);
+  const file = join(copy, GAME, 'reglages.toml');
+  await mkdir(join(dir, 'loop-config', 'hglob'), { recursive: true });
+  await writeFile(join(dir, 'loop-config', 'hglob', 'config.toml'), `port = ${await freePort()}\n`);
+
+  // Avant tout lancement.
+  for (const args of [['wait'], ['send', '1', '[]']]) {
+    const absent = await agent(copy, 'loop-config', ...args).done;
+    assert.equal(absent.out.error.code, 'dev_not_running', args[0]);
+    assert.equal(absent.code, 1);
+  }
+  const server = await dev(copy, 'loop-config');
+  await send('Page.navigate', { url: `${server.links[0]}?seed=1` });
+  await until('window.probe?.drawing?.tick > 200');
+
+  // Sans agent à l'écoute, puis abandon : la partie reprend où elle était.
+  await say('trop mou');
+  await saysBox('Aucun agent n’est à l’écoute');
+  const stopped = await state();
+  await writeFile(file, original.replace(/^cadence = 8 /m, 'cadence = 9 '));
+  await sleep(600);
+  assert.deepEqual(await state(), stopped, 'le changement du fichier attend la reprise');
+  await pressBox('Abandonner');
+  await until(`probe.drawing.tick > ${stopped.tick}`);
+  assert.equal(await shown(), null);
+  await writeFile(file, original);
+  await sleep(500);
+
+  // La demande attend le premier agent qui écoute ; un autre n'en reçoit rien.
+  await say('trop lent');
+  const pause = await state();
+  const first = agent(copy, 'loop-config', 'wait');
+  const delivered = await first.done;
+  assert.equal(delivered.code, 0);
+  const request = delivered.out;
+  assert.equal(request.phrase, 'trop lent');
+  assert.equal(request.object.name, 'Leuko');
+  assert.deepEqual(request.object.settings.map((setting) => setting.path), ['leuko.vitesse', 'leuko.cadence', 'leuko.vie']);
+  assert.equal(request.history[0].object_id, request.object.object_id);
+  const run = JSON.parse(execFileSync(hglob, ['run', GAME, '--replay', '--json'], { cwd: copy, encoding: 'utf8', input: JSON.stringify(request.replay) }));
+  assert.deepEqual({ hash: run.hash, tick: run.ticks }, pause, 'le replay va jusqu’à la pause');
+  await saysBox('Un agent a reçu la demande');
+  const second = agent(copy, 'loop-config', 'wait');
+  await sleep(1200);
+
+  // Une version invalide les refuse toutes.
+  const answer = (versions, id = request.id) => agent(copy, 'loop-config', 'send', String(id), JSON.stringify(versions)).done;
+  const versions = [{ name: 'Vif', settings: { 'leuko.vitesse': 9 } }, { name: 'Posé', settings: { 'leuko.vitesse': 2.5 } }];
+  const refused = await answer([versions[0], { name: 'Cassé', settings: { 'leuko.vitesse': 999 } }]);
+  assert.equal(refused.out.error.code, 'invalid_versions');
+  assert.match(refused.out.error.message, /Cassé : leuko\.vitesse : valeur refusée/);
+  assert.equal((await answer(versions, 99)).out.error.code, 'unknown_request');
+  assert.match(await shown(), /Un agent a reçu/, 'rien n’est arrivé à la page');
+  const sent = await answer(versions);
+  assert.deepEqual(sent.out, { id: request.id, versions: 2 });
+  assert.equal((await answer(versions)).out.error.code, 'request_answered');
+
+  // Chaque version part du même moment, 2,5 secondes avant la pause, et attend qu'on la lance.
+  await until(`[...document.querySelectorAll("form button")].some((b) => b.textContent === "Posé") && probe.drawing.tick === ${pause.tick - 150}`);
+  const moment = await state();
+  await sleep(300);
+  assert.deepEqual(await state(), moment);
+  assert.ok(await evaluate(`document.querySelector("canvas").getBoundingClientRect().bottom <= ${box()}.getBoundingClientRect().top`), 'la boîte ne cache rien du jeu');
+  await click(await pauseButton());
+  await until(`probe.drawing.tick > ${moment.tick + 30}`);
+  await pressBox('Posé');
+  await until(`probe.drawing.tick < ${moment.tick + 30}`);
+  await pressBox('Rejouer');
+  await until(`probe.drawing.tick < ${moment.tick + 30}`);
+  // Une version finie repart d'elle-même du moment.
+  await until('probe.drawing.over', 30000);
+  await until(`!probe.drawing.over && probe.drawing.tick < ${moment.tick + 60}`);
+  assert.equal(await readFile(file, 'utf8'), original, 'rien n’est écrit avant le choix');
+
+  // Une écriture impossible laisse le choix ouvert.
+  await chmod(join(copy, GAME), 0o555);
+  await pressBox('Garder');
+  await saysBox('Version non gardée');
+  await chmod(join(copy, GAME), 0o755);
+  const before = await state();
+  await pressBox('Garder');
+  await until(`!${box()}.offsetHeight && probe.drawing.tick > ${before.tick + 5}`);
+  const kept = await readFile(file, 'utf8');
+  assert.equal(kept, original.replace(/^vitesse = 5\.0 /m, 'vitesse = 2.5 '), 'seule la valeur change');
+  await sleep(500);
+  // La partie continue depuis le point joué : son replay se rejoue à l'identique.
+  await press('KeyP', 80);
+  const replay = await evaluate('({ replay: probe.replay(), hash: probe.hash() })');
+  const rerun = JSON.parse(execFileSync(hglob, ['run', GAME, '--replay', '--json'], { cwd: copy, encoding: 'utf8', input: replay.replay }));
+  assert.equal(rerun.hash, replay.hash);
+  assert.ok(JSON.parse(replay.replay).changes.some((change) => change.tick === moment.tick), 'les réglages de la version, depuis le moment');
+  await press('KeyP', 80);
+  assert.equal((await answer(versions)).out.error.code, 'request_closed');
+
+  // L'agent déjà à l'écoute reçoit la demande suivante ; abandonner après les versions rend la partie.
+  await say('encore');
+  const next = await second.done;
+  assert.equal(next.out.phrase, 'encore');
+  const again = await state();
+  await answer(versions, next.out.id);
+  await until(`probe.drawing.tick === ${Math.max(0, again.tick - 150)}`);
+  await click(await pauseButton());
+  await sleep(300);
+  await pressBox('Abandonner');
+  await until(`!${box()}.offsetHeight && probe.drawing.tick > ${again.tick}`);
+  assert.equal(await readFile(file, 'utf8'), kept);
+  await server.stop();
+  assert.equal((await agent(copy, 'loop-config', 'wait').done).out.error.code, 'dev_not_running');
   assert.deepEqual(errors, []);
 });

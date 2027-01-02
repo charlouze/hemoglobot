@@ -22,16 +22,16 @@ priv struct Drawing {
 
 /// Un objet et les valeurs de ses réglages, écrites comme dans le fichier.
 @derive(std.Json)
-priv struct DescribedObject {
-    object_id: u64
-    name: str
-    settings: Vec<SettingValue>
+pub struct DescribedObject {
+    pub object_id: u64
+    pub name: str
+    pub settings: Vec<SettingValue>
 }
 
 @derive(std.Json)
-priv struct SettingValue {
-    path: str
-    value: str
+pub struct SettingValue {
+    pub path: str
+    pub value: str
 }
 
 priv fn describe<S, G: Game<S>>(game: G, playthrough: Playthrough<S>) -> Vec<DescribedObject> {
@@ -57,17 +57,17 @@ priv fn write(text: str, mut out: [u8]) -> u64 {
 
 priv fn begin<S: std.Json + std.Storable, G: Game<S>>(game: G, seed: u64, settings_text: str) -> u64 {
     let .Ok(live) = Replayable.start(game, seed, settings_text) else { return 0 }
-    keep(move live)
+    boxed(move live)
 }
 
 /// Rejoue un replay jusqu'au tick `up_to`.
 priv fn load<S: std.Json + std.Storable, G: Game<S>>(game: G, text: str, up_to: u64) -> u64 {
     let .Ok(source) = read_replay(game, text) else { return 0 }
     let .Ok(live) = replayed(game, source, up_to, |_playthrough: Playthrough<S>| {}) else { return 0 }
-    keep(move live)
+    boxed(move live)
 }
 
-priv fn keep<S: std.Json + std.Storable>(move live: Replayable<S>) -> u64 {
+priv fn boxed<S: std.Json + std.Storable>(move live: Replayable<S>) -> u64 {
     match std.hot.try_box_new<Replayable<S>>(live) {
         .Ok(handle) => handle
         .Err(_) => 0
@@ -82,57 +82,90 @@ pub const WEB_SETTINGS: u32 = 4
 pub const WEB_OBJECTS: u32 = 5
 pub const WEB_REPLAY: u32 = 6
 pub const WEB_LOAD: u32 = 7
+pub const WEB_HISTORY: u32 = 8
+pub const WEB_MOMENT: u32 = 9
+pub const WEB_VERSION: u32 = 10
+pub const WEB_DROP: u32 = 11
+pub const WEB_DROP_MOMENT: u32 = 12
 
-/// `op` : `WEB_START` commence la partie de graine `a` avec les réglages de `data`, libère la précédente `h` et rend
-/// sa poignée (0 si elle est refusée) ; `WEB_LOAD` fait de même avec le replay de `data`, rejoué jusqu'au tick `a`
-/// (en entier si `a` est négatif), mais garde `h` s'il le refuse ; `WEB_STEP` avance d'un tick avec l'action `a`, `b` ; `WEB_DRAW` écrit dans `out`
-/// ce qu'il faut dessiner et rend sa longueur (0 si `out` est trop court) ; `WEB_REPLAY` rend la longueur du replay,
-/// et l'écrit dans `out` s'il y tient ; `WEB_HASH` rend le hash ; `WEB_SETTINGS` donne à la partie les réglages de
-/// `data` et rend 1, ou 0 si elle est finie ou s'ils sont refusés ;
-/// `WEB_OBJECTS` écrit dans `out`, comme `WEB_DRAW`, les objets et les valeurs de leurs réglages.
-pub fn web<S: std.Json + std.Storable, G: Game<S>>(game: G, op: u32, h: u64, a: i32, b: i32, data: [u8], mut out: [u8]) -> u64 {
-    if op == WEB_START {
-        if h != 0 { let _ = std.hot.try_box_drop<Replayable<S>>(h) }
-        let text = std.text.from_utf8_slice(data) catch { std.Malformed { .. } => return 0 }
-        return begin(game, a.to_u64(), text)
+priv fn op_start<S: std.Json + std.Storable + std.Clone, G: Game<S>>(game: G, h: u64, seed: i32, data: [u8]) -> u64 {
+    if h != 0 { let _ = std.hot.try_box_drop<Replayable<S>>(h) }
+    let text = std.text.from_utf8_slice(data) catch { std.Malformed { .. } => return 0 }
+    begin(game, seed.to_u64(), text)
+}
+
+priv fn op_load<S: std.Json + std.Storable + std.Clone, G: Game<S>>(game: G, h: u64, up_to: i32, data: [u8]) -> u64 {
+    let text = std.text.from_utf8_slice(data) catch { std.Malformed { .. } => return 0 }
+    let loaded = load(game, text, if up_to < 0 { std.u64.MAX } else { up_to.to_u64() })
+    // Un replay refusé laisse la partie en cours.
+    if loaded != 0 && h != 0 { let _ = std.hot.try_box_drop<Replayable<S>>(h) }
+    loaded
+}
+
+priv fn op_step<S: std.Json + std.Storable + std.Clone, G: Game<S>>(game: G, h: u64, action: Action) -> u64 {
+    let _ = std.hot.try_with_box_mut<Replayable<S>, bool>(h) { mut live =>
+        live.advance(game, action)
+        true
     }
-    if op == WEB_LOAD {
-        let text = std.text.from_utf8_slice(data) catch { std.Malformed { .. } => return 0 }
-        let loaded = load(game, text, if a < 0 { std.u64.MAX } else { a.to_u64() })
-        // Un replay refusé laisse la partie en cours.
-        if loaded != 0 && h != 0 { let _ = std.hot.try_box_drop<Replayable<S>>(h) }
-        return loaded
-    }
-    if op == WEB_STEP {
-        let _ = std.hot.try_with_box_mut<Replayable<S>, bool>(h) { mut live =>
-            live.advance(game, Action { x: a, y: b })
-            true
+    0
+}
+
+priv fn op_settings<S: std.Json + std.Storable + std.Clone, G: Game<S>>(game: G, h: u64, data: [u8]) -> u64 {
+    let text = std.text.from_utf8_slice(data) catch { std.Malformed { .. } => return 0 }
+    let applied = std.hot.try_with_box_mut<Replayable<S>, bool>(h) { mut live =>
+        match live.change(game, text) {
+            .Ok(applied) => applied
+            .Err(_) => false
         }
-        return 0
-    }
-    if op == WEB_SETTINGS {
-        let text = std.text.from_utf8_slice(data) catch { std.Malformed { .. } => return 0 }
-        let applied = std.hot.try_with_box_mut<Replayable<S>, bool>(h) { mut live =>
-            match live.change(game, text) {
-                .Ok(applied) => applied
-                .Err(_) => false
+    } ?? false
+    if applied { 1 } else { 0 }
+}
+
+priv fn op_hash<S: std.Json + std.Storable + std.Clone, G: Game<S>>(game: G, h: u64) -> u64 {
+    std.hot.try_with_box<Replayable<S>, u64>(h) { live => hash(live.playthrough) } ?? 0
+}
+
+priv fn op_replay<S: std.Json + std.Storable + std.Clone, G: Game<S>>(game: G, h: u64, mut out: [u8]) -> u64 {
+    let text = std.hot.try_with_box<Replayable<S>, str>(h) { live => std.json.encode(live.replay) } ?? ""
+    let _ = write(text, mut out)
+    text.len()
+}
+
+priv fn op_objects<S: std.Json + std.Storable + std.Clone, G: Game<S>>(game: G, h: u64, mut out: [u8]) -> u64 {
+    let text = std.hot.try_with_box<Replayable<S>, str>(h) { live => std.json.encode(describe(game, live.playthrough)) } ?? ""
+    write(text, mut out)
+}
+
+priv fn op_history<S: std.Json + std.Storable + std.Clone, G: Game<S>>(game: G, h: u64, object_id: i32, mut out: [u8]) -> u64 {
+    let text = std.hot.try_with_box<Replayable<S>, str>(h) { live => std.json.encode(history_of(game, live.replay, object_id.to_u64())) } ?? ""
+    let _ = write(text, mut out)
+    text.len()
+}
+
+priv fn op_moment<S: std.Json + std.Storable + std.Clone, G: Game<S>>(game: G, h: u64) -> u64 {
+    std.hot.try_with_box<Replayable<S>, u64>(h) { live =>
+        let found: Result<Moment<S>, Failure> = Moment.before_pause(game, live.replay)
+        match found {
+            .Ok(moment) => match std.hot.try_box_new<Moment<S>>(Moment { playthrough: moment.playthrough.clone(), replay: moment.replay.clone() }) {
+                .Ok(handle) => handle
+                .Err(_) => 0
             }
-        } ?? false
-        return if applied { 1 } else { 0 }
-    }
-    if op == WEB_HASH {
-        return std.hot.try_with_box<Replayable<S>, u64>(h) { live => hash(live.playthrough) } ?? 0
-    }
-    if op == WEB_REPLAY {
-        let text = std.hot.try_with_box<Replayable<S>, str>(h) { live => std.json.encode(live.replay) } ?? ""
-        let _ = write(text, mut out)
-        return text.len()
-    }
-    if op == WEB_OBJECTS {
-        let text = std.hot.try_with_box<Replayable<S>, str>(h) { live => std.json.encode(describe(game, live.playthrough)) } ?? ""
-        return write(text, mut out)
-    }
-    if op != WEB_DRAW { return 0 }
+            .Err(_) => 0
+        }
+    } ?? 0
+}
+
+priv fn op_version<S: std.Json + std.Storable + std.Clone, G: Game<S>>(game: G, h: u64, data: [u8]) -> u64 {
+    let text = std.text.from_utf8_slice(data) catch { std.Malformed { .. } => return 0 }
+    std.hot.try_with_box<Moment<S>, u64>(h) { moment =>
+        match moment.play_version(game, text) {
+            .Ok(live) => boxed(Replayable { playthrough: live.playthrough.clone(), replay: live.replay.clone() })
+            .Err(_) => 0
+        }
+    } ?? 0
+}
+
+priv fn op_draw<S: std.Json + std.Storable + std.Clone, G: Game<S>>(game: G, h: u64, mut out: [u8]) -> u64 {
     let text = std.hot.try_with_box<Replayable<S>, str>(h) { live =>
         let playthrough = live.playthrough
         let (player_x, player_y) = game.player(playthrough.state)
@@ -152,4 +185,31 @@ pub fn web<S: std.Json + std.Storable, G: Game<S>>(game: G, op: u32, h: u64, a: 
         })
     } ?? ""
     write(text, mut out)
+}
+
+/// `op` : `WEB_START` commence la partie de graine `a` avec les réglages de `data`, libère la précédente `h` et rend
+/// sa poignée (0 si elle est refusée) ; `WEB_LOAD` fait de même avec le replay de `data`, rejoué jusqu'au tick `a`
+/// (en entier si `a` est négatif), mais garde `h` s'il le refuse ; `WEB_STEP` avance d'un tick avec l'action `a`, `b` ; `WEB_DRAW` écrit dans `out`
+/// ce qu'il faut dessiner et rend sa longueur (0 si `out` est trop court) ; `WEB_REPLAY` rend la longueur du replay,
+/// et l'écrit dans `out` s'il y tient ; `WEB_HASH` rend le hash ; `WEB_SETTINGS` donne à la partie les réglages de
+/// `data` et rend 1, ou 0 si elle est finie ou s'ils sont refusés ;
+/// `WEB_OBJECTS` écrit dans `out`, comme `WEB_DRAW`, les objets et les valeurs de leurs réglages ; `WEB_HISTORY` fait
+/// comme `WEB_REPLAY` avec l'histoire de l'objet `a` ; `WEB_MOMENT` rend la poignée du moment de la partie `h` ;
+/// `WEB_VERSION` rend celle de la partie d'une version, jouée du moment `h` avec les réglages de `data` ;
+/// `WEB_DROP` libère la partie `h`, `WEB_DROP_MOMENT` le moment `h`.
+pub fn web<S: std.Json + std.Storable + std.Clone, G: Game<S>>(game: G, op: u32, h: u64, a: i32, b: i32, data: [u8], mut out: [u8]) -> u64 {
+    if op == WEB_START { return op_start(game, h, a, data) }
+    if op == WEB_LOAD { return op_load(game, h, a, data) }
+    if op == WEB_STEP { return op_step(game, h, Action { x: a, y: b }) }
+    if op == WEB_DRAW { return op_draw(game, h, mut out) }
+    if op == WEB_HASH { return op_hash(game, h) }
+    if op == WEB_SETTINGS { return op_settings(game, h, data) }
+    if op == WEB_OBJECTS { return op_objects(game, h, mut out) }
+    if op == WEB_REPLAY { return op_replay(game, h, mut out) }
+    if op == WEB_HISTORY { return op_history(game, h, a, mut out) }
+    if op == WEB_MOMENT { return op_moment(game, h) }
+    if op == WEB_VERSION { return op_version(game, h, data) }
+    if op == WEB_DROP { let _ = std.hot.try_box_drop<Replayable<S>>(h) }
+    if op == WEB_DROP_MOMENT { let _ = std.hot.try_box_drop<Moment<S>>(h) }
+    0
 }

@@ -21,7 +21,7 @@ priv fn there(path: str) -> bool needs { std.sys.Fs } {
 }
 
 test "new writes the skeleton under the game's name, and nothing else" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled, http.DnsLookup, http.Client.Reactor(local_client()) } {
         provide { std.sys.MemFs } {
             fake_template()
             let reply = call("new mon_jeu --json")
@@ -36,7 +36,7 @@ test "new writes the skeleton under the game's name, and nothing else" {
 }
 
 test "new refuses a name already taken and changes nothing" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled, http.DnsLookup, http.Client.Reactor(local_client()) } {
         provide { std.sys.MemFs } {
             fake_template()
             assert call("new mon_jeu").code == 0
@@ -53,7 +53,7 @@ test "new refuses a name already taken and changes nothing" {
 }
 
 test "new refuses a name Blood cannot compile" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled, http.DnsLookup, http.Client.Reactor(local_client()) } {
         provide { std.sys.MemFs } {
             fake_template()
             for name in ["Jeu", "1jeu", "_jeu", "mon-jeu", "a.b", "../x", "a/b", "é", "match", "std", "con", "com1", "lpt0", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"] {
@@ -66,7 +66,7 @@ test "new refuses a name Blood cannot compile" {
 }
 
 test "new says what it misses: a name, no more, and the template to copy" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled, http.DnsLookup, http.Client.Reactor(local_client()) } {
         provide { std.sys.MemFs } {
             assert call("new --json").out.contains("\"code\":\"missing_argument\"")
             assert call("new a b --json").out.contains("\"code\":\"unknown_argument\"")

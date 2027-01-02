@@ -1,0 +1,86 @@
+/// `hglob wait` et `hglob send` : l'agent parle à `hglob dev`, sur la machine qui le lance.
+namespace hglob
+
+/// Entre deux appels, pendant l'attente d'une demande.
+priv const POLL_MS: i64 = 500
+
+/// L'adresse de `hglob dev`, que donne la configuration de la machine.
+priv fn dev_url(json: bool) -> Result<str, sim.Reply> needs { std.sys.Env, std.sys.Fs, std.sys.Random } {
+    let .Some(config_file) = config_path() else { return .Err(sim.error_reply("invalid_config", "ni XDG_CONFIG_HOME ni HOME", json)) }
+    // Sans configuration, `hglob dev` n'a jamais tourné : rien à créer ici.
+    let exists = std.sys.Fs.exists(config_file) catch { std.sys.IoError { .. } => false }
+    if !exists { return .Err(not_running(json)) }
+    match load_config(config_file, json) {
+        .Ok(config) => .Ok("http://127.0.0.1:${config.port}/${config.secret}/")
+        .Err(reply) => .Err(reply.clone())
+    }
+}
+
+priv fn not_running(json: bool) -> sim.Reply {
+    sim.error_reply("dev_not_running", "`hglob dev` ne tourne pas sur cette machine : lancez-le sur le jeu, puis réessayez", json)
+}
+
+/// Poste `body` et rend le statut et le corps de la réponse ; `.None` si `hglob dev` ne répond pas.
+priv fn call_dev(url: str, body: str) -> Option<(u16, str)> needs { http.Client } {
+    try {
+        let call = http.ClientRequest.post(url).with_text_body(body)
+        call.max_response_bytes = BODY_LIMIT
+        let response = http.Client.execute(call)?
+        // Un autre programme sur le port ne connaît pas le secret.
+        if response.status != 200 && response.status != 400 { Option<(u16, str)>.None } else { .Some((response.status, response.text()?)) }
+    } catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => .None
+    }
+}
+
+/// La réponse d'un échec de `hglob dev`, telle quelle en JSON, sinon son message.
+priv fn relayed(body: str, json: bool) -> sim.Reply {
+    if !json { return sim.error_reply("refused", message_of(sim.Reply { code: 1, out: body.clone() }), false) }
+    let out = body.trim().clone()
+    out.push("\n")
+    sim.Reply { code: 1, out }
+}
+
+priv fn described(delivery: Delivery) -> str {
+    let out = "demande ${delivery.id}\nphrase : ${delivery.phrase}\nobjet : ${delivery.object.name} (${delivery.object.object_id})\n"
+    for setting in delivery.object.settings { out.push("  ${setting.path} = ${setting.value}\n") }
+    out.push("histoire :\n")
+    for event in delivery.history { out.push("  ${event.line()}\n") }
+    out.push("replay : ${std.json.encode(delivery.replay)}\n")
+    out
+}
+
+/// Attend une demande et la rend.
+priv fn wait(json: bool) -> sim.Reply needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random } {
+    let url = match dev_url(json) {
+        .Ok(url) => url.clone()
+        .Err(reply) => return reply.clone()
+    }
+    url.push("attente")
+    loop {
+        let .Some((status, body)) = call_dev(url, "") else { return not_running(json) }
+        if status != 200 { return relayed(body, json) }
+        if body != "{}" {
+            if json { return sim.Reply { code: 0, out: "$body\n" } }
+            let delivery = std.json.decode<Delivery>(body) catch { std.json.Bad { .. } => return not_running(json) }
+            return sim.Reply { code: 0, out: described(delivery) }
+        }
+        std.time.sleep(std.time.millis(POLL_MS))
+    }
+}
+
+/// Répond à la demande `id` par des versions.
+priv fn send(id: str, versions: str, json: bool) -> sim.Reply needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Random } {
+    let number = std.num.parse_u64(id) catch { std.Malformed { .. } | std.Overflow { .. } => return sim.error_reply("invalid_argument", "send attend le numéro de la demande, reçu : $id", json) }
+    let url = match dev_url(json) {
+        .Ok(url) => url.clone()
+        .Err(reply) => return reply.clone()
+    }
+    url.push("demandes/$number/versions")
+    let .Some((status, body)) = call_dev(url, versions) else { return not_running(json) }
+    if status != 200 { return relayed(body, json) }
+    sim.Reply { code: 0, out: if json { "$body\n" } else { "versions de la demande $number envoyées\n" } }
+}
+
+/// `wait` et `send` ne parlent qu'à cette machine, en clair.
+priv fn local_client() -> http.ClientReactorConfig { http.ClientReactorConfig { allow_http: true, allow_private_ips: true } }

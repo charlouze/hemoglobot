@@ -207,7 +207,7 @@ priv fn play<S: std.Json + std.Storable, G: Game<S>>(game: G, options: Options) 
     }
     if report.history is .Some(events) {
         out.push("histoire :\n")
-        for event in events { out.push("tick ${event.tick} : ${event.kind} (${event.id}), cause : ${std.json.encode(event.cause)}\n") }
+        for event in events { out.push("${event.line()}\n") }
     }
     if report.hashes is .Some(each) {
         for i in 0..each.len() { out.push("tick ${i + 1} : ${each[i]}\n") }
@@ -223,6 +223,17 @@ pub fn wants_replay(args: Vec<str>) -> bool { args.contains("--replay") }
 /// avec le JSON du replay dans `input`. Les deux prennent `[--history ID] [--hashes] [--json]`.
 pub fn headless<S: std.Json + std.Storable, G: Game<S>>(game: G, args: Vec<str>, input: str) -> Reply {
     let json = args.contains("--json")
+    // `--settings TOML --versions JSON`, que `hglob dev` demande pour la réponse d'un agent.
+    if args.len() >= 4 && args[0] == "--settings" && args[2] == "--versions" {
+        return match read_versions(game.settings(), args[1], args[3]) {
+            .Ok(versions) => {
+                let out = std.json.encode(versions)
+                out.push("\n")
+                Reply { code: 0, out }
+            }
+            .Err(failure) => error_reply(failure.code, failure.message, json)
+        }
+    }
     match parse(game, args, input, json) {
         .Ok(options) => play(game, options)
         .Err(reply) => reply

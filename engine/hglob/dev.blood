@@ -4,6 +4,8 @@ namespace hglob
 priv const DEFAULT_PORT: u16 = 7878
 /// Le plus court secret qu'on accepte d'un humain ; celui qu'on tire en a 32.
 priv const SECRET_MIN: u64 = 20
+/// Le plus gros corps qu'on accepte : une demande porte le replay entier de sa partie.
+priv const BODY_LIMIT: u64 = 33554432
 
 /// La configuration de la machine, hors des dépôts.
 priv struct Config {
@@ -100,22 +102,42 @@ priv struct News {
     error: Option<str>
 }
 
-priv struct SettingsState {
+/// Tout ce que le serveur garde derrière son verrou.
+priv struct DevState {
     /// Ce que la dernière lecture du fichier a donné.
     seen: str
     news: News
+    requests: Requests
 }
 
 /// Le verrou est linéaire : à consommer sur toutes les sorties.
-priv fn drop_watched(move watched: std.sync.Mutex<SettingsState>) { let _ = std.sync.Mutex.into_inner(move watched) }
+priv fn drop_watched(move watched: std.sync.Mutex<DevState>) { let _ = std.sync.Mutex.into_inner(move watched) }
 
 priv const NEWS_TOPIC: str = "nouvelles"
 
+priv fn seen_ok(text: str) -> str { "ok:$text" }
+
+/// Les nouvelles de réglages valides.
+priv fn valid_news(launch: str, settings_text: str) -> News { News { launch: launch.clone(), settings_text: settings_text.clone(), error: .None } }
+
+/// `text`, valide, devient les réglages en cours : le fichier qui le porte n'est plus à relire.
+priv fn adopt(mut state: DevState, text: str) {
+    let launch = state.news.launch.clone()
+    state.seen = seen_ok(text)
+    state.news = valid_news(launch, text)
+}
+
+priv fn dev_state(launch: str, settings_text: str) -> DevState {
+    let state = DevState { seen: "", news: valid_news(launch, ""), requests: Requests.new(launch) }
+    adopt(mut state, settings_text)
+    state
+}
+
 /// Met `news` à jour après une lecture du fichier, et dit si elle a changé quelque chose.
 /// `read` et `check` échouent avec le message à montrer ; `check` n'est appelé que sur un texte nouveau.
-priv fn refresh(mut watched: SettingsState, read: Result<str, str>, check: |str| -> Result<(), str>) -> bool {
+priv fn refresh(mut watched: DevState, read: Result<str, str>, check: |str| -> Result<(), str>) -> bool {
     let seen = match read {
-        .Ok(text) => "ok:$text"
+        .Ok(text) => seen_ok(text)
         .Err(message) => "err:$message"
     }
     if seen == watched.seen { return false }
@@ -128,7 +150,7 @@ priv fn refresh(mut watched: SettingsState, read: Result<str, str>, check: |str|
         .Err(message) => .Err(message.clone())
     }
     match checked {
-        .Ok(text) => { watched.news.settings_text = text.clone(); watched.news.error = .None }
+        .Ok(text) => adopt(mut watched, text)
         .Err(message) => watched.news.error = .Some(message.clone())
     }
     true
@@ -144,8 +166,38 @@ priv fn message_of(reply: sim.Reply) -> str {
     try { std.json.decode<Refusal>(reply.out)?.error.message.clone() } catch { std.json.Bad { .. } => reply.out.clone() }
 }
 
+/// La réponse de l'agent, contrôlée par le programme du jeu sur les réglages `settings_text`.
+priv fn check_versions(binary: str, settings_text: str, text: str) -> Result<Vec<sim.Version>, sim.Reply> needs { std.sys.Process } {
+    // Elle passe en argument au programme du jeu, comme les réglages.
+    if text.len() > ARGUMENT_LIMIT {
+        return .Err(sim.error_reply("invalid_versions", "réponse de plus de $ARGUMENT_LIMIT octets", true))
+    }
+    let args = ["--settings", settings_text.clone(), "--versions", text.clone(), "--json"].to_vec()
+    let reply = launch_game(binary, args, .None, true)
+    if reply.code != 0 { return .Err(reply) }
+    .Ok(std.json.decode<Vec<sim.Version>>(reply.out) catch {
+        std.json.Bad { .. } => return .Err(sim.error_reply("game_crashed", "réponse illisible du jeu", true))
+    })
+}
+
+/// Écrit les réglages de la version gardée dans le fichier, s'il reste valide, et rend son nouveau texte.
+priv fn keep_version(dir: str, binary: str, version: sim.Version) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+    let text = match read_settings_file(dir, true) {
+        .Ok(text) => text
+        .Err(reply) => return .Err(message_of(reply))
+    }
+    let changed = match sim.write_settings(text, version.settings) {
+        .Ok(changed) => changed.clone()
+        .Err(failure) => return .Err(failure.message.clone())
+    }
+    if check_settings(binary, changed, true) is .Err(reply) { return .Err(message_of(reply)) }
+    let path = std.path.join(dir, SETTINGS_FILE)
+    std.sys.write_text(path, changed) catch { std.sys.IoError { .. } => return .Err("impossible d'écrire $path") }
+    .Ok(changed)
+}
+
 /// Le secret est le premier segment du chemin : les adresses relatives de la page le gardent.
-priv layer DevServer(files: Files, watched: view std.sync.Mutex<SettingsState>): http.Exchange needs { http.SseHub } {
+priv layer DevServer(files: Files, dir: str, binary: str, watched: view std.sync.Mutex<DevState>): http.Exchange needs { http.SseHub, std.sys.Fs, std.sys.Process } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {}
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         let path = req.path()
@@ -154,9 +206,38 @@ priv layer DevServer(files: Files, watched: view std.sync.Mutex<SettingsState>):
             return .Reply(http.Response.text(403, "Accès refusé : ouvrez le lien que donne `hglob dev`."))
         }
         let file = std.text.from_utf8_slice(path[prefix.len()..path.len()]) catch { std.Malformed { .. } => return .Reply(http.Response.status(404)) }
+        if routed(file) {
+            let method = if req.method() == http.Method.Post { "POST" } else { "GET" }
+            let body = std.text.from_utf8_slice(req.body_bytes()) catch { std.Malformed { .. } => return .Reply(http.Response.status(400)) }
+            // Illisible, elle nomme un lancement qui n’est celui d’aucun.
+            let launch = std.text.from_utf8_slice(req.query()) catch { std.Malformed { .. } => "illisible" }
+            let answer = watched.with(|mut w: DevState| {
+                let current = w.news.launch.clone()
+                let kept: Option<str> = .None
+                let answer = route(mut w.requests, Call { method, path: file, launch, body }, |settings_text: str, text: str| {
+                    check_versions(binary, settings_text, text)
+                }, |version: sim.Version| -> Result<str, str> {
+                    match keep_version(dir, binary, version) {
+                        .Ok(changed) => {
+                            kept = .Some(changed.clone())
+                            .Ok(std.json.encode(valid_news(current, changed)))
+                        }
+                        .Err(message) => .Err(message.clone())
+                    }
+                })
+                // La page qui a gardé la version reçoit ses réglages avec la réponse, les autres par les nouvelles.
+                if kept is .Some(text) {
+                    adopt(mut w, text)
+                    let _ = http.SseHub.publish(NEWS_TOPIC, http.SseFrame.data(std.json.encode(w.news)))
+                }
+                answer
+            })
+            let response = http.Response.text(answer.status, answer.body).with_content_type("application/json")
+            return .Reply(response.with_header("Cache-Control", "no-store"))
+        }
         if file == NEWS_TOPIC {
             // La page reçoit tout de suite l'état présent, puis chaque changement.
-            let now = watched.with(|mut w: SettingsState| std.json.encode(w.news))
+            let now = watched.with(|mut w: DevState| std.json.encode(w.news))
             let _ = http.SseHub.subscribe(meta.conn_id, NEWS_TOPIC)
             let _ = http.SseHub.push_to(meta.conn_id, http.SseFrame.data(now))
             return .Sse { head: http.ResponseHead.sse() }
@@ -165,7 +246,7 @@ priv layer DevServer(files: Files, watched: view std.sync.Mutex<SettingsState>):
             "" => http.Response.text(200, dev_page(files.launch)).with_content_type("text/html; charset=utf-8")
             "jeu.wasm" => http.Response.bytes(200, files.wasm.clone()).with_content_type("application/wasm")
             "reglages.toml" => {
-                let settings = watched.with(|mut w: SettingsState| w.news.settings_text.clone())
+                let settings = watched.with(|mut w: DevState| w.news.settings_text.clone())
                 http.Response.text(200, settings)
             }
             _ => return .Reply(http.Response.status(404))
@@ -177,21 +258,24 @@ priv layer DevServer(files: Files, watched: view std.sync.Mutex<SettingsState>):
 
 /// La page du jeu publié, plus ce que seul `hglob dev` lui donne.
 priv fn dev_page(launch: str) -> str {
-    page.INDEX.replace("</script>", "${page.DEV_APPLY}${page.DEV_DESIGNATION}</script>\n${page.DEV_NEWS.replace("LAUNCH", launch)}")
+    page.INDEX.replace("</script>", "${page.DEV_APPLY}${page.DEV_DESIGNATION}${page.DEV_LOOP.replace("LAUNCH", launch)}</script>\n${page.DEV_NEWS.replace("LAUNCH", launch)}")
 }
 
 /// Relit les réglages du jeu et dit aux pages ce qui a changé.
-priv layer SettingsWatch(dir: str, binary: str, watched: view std.sync.Mutex<SettingsState>): http.Ticker needs { http.SseHub, std.sys.Fs, std.sys.Process } {
+priv layer SettingsWatch(dir: str, binary: str, watched: view std.sync.Mutex<DevState>): http.Ticker needs { http.SseHub, std.sys.Fs, std.sys.Process } {
     fn on_tick(_now_ms: u64) -> http.TickAction {
         let read: Result<str, str> = match read_settings_file(dir, true) {
             .Ok(text) => .Ok(text.clone())
             .Err(reply) => .Err(message_of(reply))
         }
         // shortcut: la validation bloque le serveur le temps d'un lancement du jeu, à chaque changement du fichier.
-        let changed = watched.with(|mut w: SettingsState| {
+        let changed = watched.with(|mut w: DevState| {
+            w.requests.turn()
             let updated = refresh(mut w, read, |text: str| -> Result<(), str> {
-                let reply = launch_game(binary, check_args(text, true), .None, true)
-                if reply.code == 0 { .Ok(()) } else { .Err(message_of(reply)) }
+                match check_settings(binary, text, true) {
+                    .Ok(_) => .Ok(())
+                    .Err(reply) => .Err(message_of(reply))
+                }
             })
             if updated { Option.Some(std.json.encode(w.news)) } else { Option.None }
         })
@@ -301,12 +385,11 @@ priv fn serve_game(dir: str, settings_text: str, config: Config, hosts: Vec<str>
     std.sys.Stdio.write_out(std.bytes.of_str(out)) catch { std.sys.IoError { .. } => return failed }
     let tag = std.sys.Random.bytes(8) catch { std.os.Errno { .. } => return failed }
     let files = Files { secret: config.secret.clone(), launch: std.enc.hex_str(tag), wasm: move wasm }
-    let news = News { launch: files.launch.clone(), settings_text: settings_text.clone(), error: .None }
-    let watched = std.sync.Mutex.new(SettingsState { seen: "ok:$settings_text", news })
+    let watched = std.sync.Mutex.new(dev_state(files.launch, settings_text))
     defer drop_watched(move watched)
     let binary = std.path.join(dir, native)
-    provide { http.SseHub.Memory(http.SseHubConfig {}), http.WorkerLane.None, http.PipeLane.None, DevServer(files, watched), SettingsWatch(dir.clone(), binary, watched) } {
-        http.serve_exchange_on(listener, http.ServeOptions { tick_ms: .Some(200) }) catch {
+    provide { http.SseHub.Memory(http.SseHubConfig {}), http.WorkerLane.None, http.PipeLane.None, DevServer(files, dir.clone(), binary.clone(), watched), SettingsWatch(dir.clone(), binary, watched) } {
+        http.serve_exchange_on(listener, http.ServeOptions { tick_ms: .Some(200), config: http.Config { max_body: BODY_LIMIT } }) catch {
             std.sys.IoError { .. } => return failed,
             e => return sim.error_reply("serve_failed", "le serveur s'est arrêté : ${e}", json),
         }

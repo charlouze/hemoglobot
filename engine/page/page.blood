@@ -12,8 +12,9 @@ pub const INDEX: str = r#"<!doctype html>
   html, body { margin: 0; height: 100%; overflow: hidden; background: black; }
   * { touch-action: none; user-select: none; -webkit-user-select: none; }
   canvas { display: block; width: 100%; height: 100%; }
-  button { position: fixed; z-index: 2; top: .5em; right: .5em; min-width: 44px; min-height: 44px; padding: .25em .75em; border: 1px solid white;
+  button { min-width: 44px; min-height: 44px; padding: .25em .75em; border: 1px solid white;
            border-radius: .5em; background: rgba(0, 0, 0, .6); color: white; font: 1rem system-ui, sans-serif; }
+  body > button { position: fixed; z-index: 2; top: .5em; right: .5em; }
   button[hidden] { display: none; }
   div { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
         padding: 1em; background: rgba(0, 0, 0, .6); color: white; font: 1.25rem system-ui, sans-serif; text-align: center; }
@@ -81,12 +82,25 @@ let target = null;
 let drag = null;
 const held = new Set();
 let paused = false;
-// La désignation, que seule la page de `hglob dev` ajoute à la pause.
+// La désignation, que seule la page de `hglob dev` ajoute à la pause (`DEV_DESIGNATION`). Elle donne `tap(event)`,
+// `draw()`, `refresh()` quand les réglages changent et `resume()` ; `DEV_LOOP` lui donne `changed(objet)`.
 let designation = null;
 // Les effets en cours, tenus par la page seule : la simulation ne les connaît pas.
 const flashes = new Map();
 let explosions = [];
 let shakeUntil = 0;
+// Ce qui se joue à l'écran : la partie seule. La boucle de `hglob dev` met la demande en cours à sa place.
+// `pausable` : la pause a un sens, et son bouton se montre. `restartable` : un geste lance une autre partie.
+// `tap` : un toucher pendant la pause. `afterTicks` : à chaque image, après les ticks.
+const solo = {
+  pausable: () => !drawing.over,
+  restartable: () => drawing.over,
+  tap: (event) => designation?.tap(event),
+  afterTicks() {
+    if (drawing.over && message.hidden) show('Partie terminée', 'Touchez, cliquez ou appuyez sur Espace pour rejouer.');
+  },
+};
+let mode = solo;
 const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
 
 const call = (op, a = 0, b = 0) => game.hg(op, handle, a, b, settingsAt, settings.length, out, OUT_SIZE);
@@ -123,11 +137,9 @@ function pause(on) {
   if (!on) designation?.resume();
 }
 
-function start(seed) {
-  handle = call(START, seed);
-  if (!handle) throw new Error('réglages refusés');
+// Lit une partie qui prend l'écran.
+function enter() {
   owed = 0;
-  pause(false);
   message.hidden = true;
   // Les numéros d'objet repartent de zéro : rien de la partie précédente ne doit rester.
   drawing = undefined;
@@ -135,6 +147,12 @@ function start(seed) {
   explosions = [];
   shakeUntil = 0;
   read();
+}
+function start(seed) {
+  handle = call(START, seed);
+  if (!handle) throw new Error('réglages refusés');
+  pause(false);
+  enter();
 }
 const randomSeed = () => Math.floor(Math.random() * 2 ** 31);
 const restart = () => start(randomSeed());
@@ -219,8 +237,8 @@ function aim(event) {
   }
 }
 addEventListener('pointerdown', (event) => {
-  if (drawing.over) restart();
-  if (paused) return designation?.tap(event);
+  if (mode.restartable()) restart();
+  if (paused) return mode.tap(event);
   // Le premier doigt garde la main.
   if (event.pointerType !== 'mouse' && !drag) {
     drag = { id: event.pointerId, finger: point(event), player: { x: drawing.player_x, y: drawing.player_y } };
@@ -233,11 +251,14 @@ for (const type of ['pointerup', 'pointercancel']) {
     if (drag?.id === event.pointerId) target = drag = null;
   });
 }
-addEventListener('contextmenu', (event) => event.preventDefault());
+// Un champ de texte garde son menu, pour coller, et ses touches.
+const typing = (event) => event.target instanceof HTMLInputElement;
+addEventListener('contextmenu', (event) => { if (!typing(event)) event.preventDefault(); });
 addEventListener('keydown', (event) => {
-  if (drawing.over && !event.repeat && (event.code === 'Space' || event.code === 'Enter')) restart();
+  if (typing(event)) return;
+  if (mode.restartable() && !event.repeat && (event.code === 'Space' || event.code === 'Enter')) restart();
   if (event.ctrlKey || event.metaKey || event.altKey) return;
-  if ((event.code === 'KeyP' || event.code === 'Escape') && !event.repeat && !drawing.over) pause(!paused);
+  if ((event.code === 'KeyP' || event.code === 'Escape') && !event.repeat && mode.pausable()) pause(!paused);
   if (!KEYS[event.code]) return;
   event.preventDefault();
   held.add(event.code);
@@ -246,7 +267,7 @@ addEventListener('keydown', (event) => {
 addEventListener('keyup', (event) => held.delete(event.code));
 addEventListener('blur', () => held.clear());
 // La partie attend qu'on la reprenne : revenir sur la page ne suffit pas.
-document.addEventListener('visibilitychange', () => { if (document.hidden && !drawing.over) pause(true); });
+document.addEventListener('visibilitychange', () => { if (document.hidden && mode.pausable()) pause(true); });
 // À l'appui : un navigateur ne donne pas de `click` à un second doigt, quand le premier dirige.
 button.addEventListener('pointerdown', (event) => {
   event.stopPropagation();
@@ -270,9 +291,9 @@ requestAnimationFrame(function loop(now) {
     read();
     owed -= tick;
   }
-  button.hidden = drawing.over;
+  button.hidden = !mode.pausable();
   draw(performance.now());
-  if (drawing.over && message.hidden) show('Partie terminée', 'Touchez, cliquez ou appuyez sur Espace pour rejouer.');
+  mode.afterTicks();
   requestAnimationFrame(loop);
 });
 </script>
@@ -283,6 +304,8 @@ pub const DEV_APPLY: str = r#"
 // L'opération `WEB_SETTINGS` de `sim.web`.
 const SETTINGS = 4;
 window.applySettings = (text) => {
+  // Pendant une demande, le changement attend la reprise de la partie.
+  if (mode !== solo) return;
   copySettings(new TextEncoder().encode(text));
   // Le tick suivant relit le dessin : le relire ici rejouerait les effets du dernier.
   call(SETTINGS);
@@ -331,6 +354,7 @@ let tapped = null;
 function describe(id) {
   designated = ask(OBJECTS).find((object) => object.object_id === id) ?? null;
   panel.hidden = !designated;
+  designation.changed?.(designated);
   if (!designated) return;
   panel.textContent = [designated.name, ...designated.settings.map((setting) => setting.path + ' = ' + setting.value)].join('\n');
 }
@@ -354,13 +378,15 @@ designation = {
     if (!shape) {
       designated = null;
       panel.hidden = true;
+      designation.changed?.(null);
       return;
     }
     describe(shape.object_id);
     // Le panneau se tient dans la moitié que l'objet laisse libre.
     const low = shape.y / ONE > drawing.screen.height / 2;
     panel.style.top = low ? '4em' : 'auto';
-    panel.style.bottom = low ? 'auto' : '1em';
+    // En bas, au-dessus de la demande à écrire.
+    panel.style.bottom = low ? 'auto' : '6em';
   },
   draw() {
     const shape = designated && drawing.shapes.find((each) => each.object_id === designated.object_id);
@@ -378,6 +404,211 @@ designation = {
   resume() {
     designated = tapped = null;
     panel.hidden = true;
+    designation.changed?.(null);
   },
 };
+"#
+
+/// Sous `hglob dev` seulement : la boucle.
+pub const DEV_LOOP: str = r#"
+// Les opérations de `sim.web` pour la boucle.
+const REPLAY = 6, HISTORY = 8, MOMENT = 9, VERSION = 10, DROP = 11, DROP_MOMENT = 12;
+// Entre deux nouvelles de la demande, et avant qu'une version finie reparte.
+const POLL = 500, RESTART_DELAY = 1000;
+// Le lancement de `hglob dev` que nomment les adresses d'une demande.
+const of = (id, deed = '') => 'demandes/' + id + deed + '?LAUNCH';
+// La demande en cours : la partie attend son choix, et seules les versions se jouent.
+let request = null;
+
+const box = document.body.appendChild(document.createElement('form'));
+document.head.appendChild(document.createElement('style')).textContent = 'form { position: fixed; left: .5em; right: .5em;'
+  + 'bottom: .5em; margin: auto; max-width: 30em; z-index: 2; display: flex; flex-wrap: wrap; gap: .5em; justify-content: center; align-items: center;'
+  + 'padding: .5em; border-radius: .5em; background: rgba(0, 0, 0, .85); color: white; font: 1rem system-ui, sans-serif; } form[hidden] { display: none; }';
+box.hidden = true;
+// Ses touchers ne mènent ni ne désignent rien.
+box.addEventListener('pointerdown', (event) => event.stopPropagation());
+const field = document.createElement('input');
+field.setAttribute('aria-label', 'Ce qui ne va pas');
+field.placeholder = 'Qu’est-ce qui ne va pas ?';
+field.style.cssText = 'flex: 1; min-width: 8em; min-height: 44px; font: inherit; user-select: text; -webkit-user-select: text; touch-action: auto;';
+const status = document.createElement('p');
+status.setAttribute('role', 'status');
+status.style.cssText = 'flex-basis: 100%; margin: 0; text-align: center; white-space: pre-wrap;';
+function control(label, act, type = 'button') {
+  const made = Object.assign(document.createElement('button'), { type, textContent: label });
+  // Lâcher le bouton : Espace ne doit pas le presser à nouveau en jouant.
+  made.addEventListener('click', () => { made.blur(); act?.(); });
+  return made;
+}
+const sendButton = control('Envoyer', null, 'submit');
+const abandonButton = control('Abandonner', abandon);
+function lay(...parts) {
+  box.replaceChildren(...parts);
+  box.hidden = false;
+}
+
+// Pendant une demande, le jeu se tient au-dessus de la boîte : elle n'en cache rien.
+new ResizeObserver(() => {
+  canvas.style.height = request && box.offsetHeight ? 'calc(100% - ' + (box.offsetHeight + 16) + 'px)' : '';
+}).observe(box);
+
+// L'objet que la demande désigne.
+let object = null;
+designation.changed = (found) => {
+  if (request) return;
+  object = found;
+  if (!found) box.hidden = true;
+  else if (box.hidden) lay(field, sendButton);
+};
+
+// Ce que le module écrit en réponse à `op`, même plus long que `out`.
+function whole(op, a = 0) {
+  const length = Number(call(op, a));
+  const size = Math.max(length, OUT_SIZE);
+  const at = length > OUT_SIZE ? game.blood_alloc(size, 16) >>> 0 : out;
+  if (at !== out) game.hg(op, handle, a, 0, settingsAt, settings.length, at, size);
+  const text = new TextDecoder().decode(new Uint8Array(game.memory.buffer, at, length));
+  if (at !== out) game.blood_free(at, size);
+  return text;
+}
+const drop = (which, op = DROP) => { if (which) game.hg(op, which, 0, 0, settingsAt, settings.length, out, 0); };
+const post = (path, body) => fetch(path, { method: 'POST', body });
+// Insiste tant que le réseau manque : sinon un agent recevrait une demande abandonnée.
+const forget = (id) => post(of(id, '/abandon')).catch(() => setTimeout(() => forget(id), POLL));
+
+box.addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const phrase = field.value.trim();
+  if (request || !object || !phrase) return;
+  // Composé en texte : la page ne relit pas ce que le module a écrit.
+  const body = '{"phrase":' + JSON.stringify(phrase) + ',"object":' + JSON.stringify(object)
+    + ',"history":' + whole(HISTORY, object.object_id) + ',"replay":' + whole(REPLAY) + '}';
+  const mine = request = mode = { live: handle, settings, playing: false,
+    pausable: () => mine.playing, restartable: () => false, tap() {}, afterTicks() {} };
+  designation.resume();
+  status.textContent = 'Envoi de la demande…';
+  lay(status, abandonButton);
+  field.blur();
+  let answer;
+  try {
+    const response = await post('demandes', body);
+    answer = await response.json();
+    if (!response.ok) throw new Error(answer.error.message);
+  } catch (failure) {
+    if (request === mine) status.textContent = 'La demande n’est pas partie : ' + failure.message;
+    return;
+  }
+  // Abandonnée avant d'arriver.
+  if (request !== mine) return forget(answer.id);
+  mine.id = answer.id;
+  follow(mine);
+});
+
+// Dit où en est la demande, jusqu'à l'arrivée des versions.
+async function follow(mine) {
+  while (request === mine) {
+    try {
+      const response = await fetch(of(mine.id));
+      const standing = await response.json();
+      if (request !== mine) return;
+      if (!response.ok) throw new Error(standing.error.message);
+      if (standing.state === 'Closed') return finish(false);
+      if (standing.versions.length) return offer(mine, standing.versions);
+      status.textContent = standing.state === 'Delivered' ? 'Un agent a reçu la demande.'
+        : standing.listening ? 'Un agent écoute : la demande va lui parvenir.'
+        : 'Aucun agent n’est à l’écoute : la demande est gardée pour le premier qui écoute.';
+    } catch {
+      if (request === mine) status.textContent = '`hglob dev` ne répond pas.';
+    }
+    await new Promise((done) => setTimeout(done, POLL));
+  }
+}
+
+function offer(mine, versions) {
+  mine.moment = game.hg(MOMENT, mine.live, 0, 0, settingsAt, settings.length, out, OUT_SIZE);
+  mine.versions = versions;
+  mine.tabs = versions.map(({ name }, index) => control(name, () => play(mine, index, true)));
+  mine.afterTicks = () => {
+    if (drawing.over) mine.restart ??= setTimeout(() => { if (request === mine) play(mine, mine.index, !paused); }, RESTART_DELAY);
+  };
+  status.textContent = '';
+  lay(...mine.tabs, control('Rejouer', () => play(mine, mine.index, true)), control('Garder', () => keep(mine)), abandonButton, status);
+  // La première attend qu'on la lance.
+  play(mine, 0, false);
+}
+
+// Joue la version `index` depuis le moment.
+function play(mine, index, running) {
+  clearTimeout(mine.restart);
+  mine.restart = undefined;
+  if (mine.keeping) return;
+  copySettings(new TextEncoder().encode(mine.versions[index].settings));
+  drop(mine.handle);
+  mine.handle = handle = game.hg(VERSION, mine.moment, 0, 0, settingsAt, settings.length, out, OUT_SIZE);
+  mine.index = index;
+  mine.tabs.forEach((tab, at) => {
+    tab.setAttribute('aria-pressed', at === index);
+    tab.style.background = at === index ? '#555' : '';
+  });
+  mine.playing = true;
+  status.textContent = '';
+  // Une page cachée attend son retour.
+  pause(!running || document.hidden);
+  enter();
+}
+
+async function keep(mine) {
+  if (mine.keeping) return;
+  mine.keeping = true;
+  // Le fichier s'écrit peut-être déjà : abandonner attend la réponse.
+  abandonButton.disabled = true;
+  clearTimeout(mine.restart);
+  pause(true);
+  try {
+    const response = await post(of(mine.id, '/choix'), String(mine.index));
+    const news = await response.json();
+    if (request !== mine) return;
+    if (!response.ok) throw new Error(news.error.message);
+    // Le fichier porte maintenant la version : ses réglages arrivent avec la réponse.
+    window.news = news;
+    finish(true);
+  } catch (failure) {
+    if (request !== mine) return;
+    mine.keeping = abandonButton.disabled = false;
+    mine.restart = undefined;
+    status.textContent = 'Version non gardée : ' + failure.message;
+  }
+}
+
+// La partie reprend : avec la version gardée, ou là où elle s'était arrêtée, avec les mêmes réglages.
+function finish(kept) {
+  const mine = request;
+  request = null;
+  mode = solo;
+  clearTimeout(mine.restart);
+  box.hidden = true;
+  field.value = '';
+  abandonButton.disabled = false;
+  drop(mine.moment, DROP_MOMENT);
+  if (kept) {
+    drop(mine.live);
+    pause(false);
+  } else {
+    drop(mine.handle);
+    handle = mine.live;
+    copySettings(mine.settings);
+    pause(false);
+    enter();
+  }
+  // Ce que le fichier a changé pendant la demande s'applique maintenant.
+  if (window.news) window.applySettings(window.news.settings_text);
+  if (document.hidden) pause(true);
+}
+
+function abandon() {
+  if (request.id) forget(request.id);
+  finish(false);
+}
+// Un onglet fermé ne laisse pas sa demande à un agent.
+addEventListener('pagehide', (event) => { if (!event.persisted && request?.id) navigator.sendBeacon(of(request.id, '/abandon')); });
 "#

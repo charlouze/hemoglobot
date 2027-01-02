@@ -1,14 +1,15 @@
 /// La commande `hglob`. Elle ne connaît aucun jeu : elle compile celui qu'on lui désigne et le lance.
 namespace hglob
 
-priv const USAGE: str = "usage : hglob new <nom> [--json], hglob run <dossier du jeu> (--seed N --ticks N [--actions JSON] | --replay [--ticks N] < replay.json) [--history ID] [--hashes] [--json], hglob build <dossier du jeu> [--json], ou hglob dev <dossier du jeu> [--json]"
+priv const USAGE: str = "usage : hglob new <nom> [--json], hglob run <dossier du jeu> (--seed N --ticks N [--actions JSON] | --replay [--ticks N] < replay.json) [--history ID] [--hashes] [--json], hglob build <dossier du jeu> [--json], hglob dev <dossier du jeu> [--json], hglob wait [--json], ou hglob send <demande> <versions JSON> [--json]"
 /// Le site publié d'un jeu, dans son dossier.
 priv const SITE: str = ".blood/hglob/site"
 
 /// Le fichier de réglages d'un jeu, à la racine de son dossier.
 priv const SETTINGS_FILE: str = "reglages.toml"
+// Ce qu'on passe en argument au programme d'un jeu : les réglages et la réponse d'un agent.
 // shortcut: le texte des réglages passe en argument, que Linux borne à 128 Kio ; le passer par un fichier s'il en faut plus.
-priv const SETTINGS_LIMIT: u64 = 100000
+priv const ARGUMENT_LIMIT: u64 = 100000
 
 /// Le texte des réglages, tel que le programme du jeu peut le recevoir en argument.
 priv fn read_settings_file(dir: str, json: bool) -> Result<str, sim.Reply> needs { std.sys.Fs } {
@@ -16,8 +17,8 @@ priv fn read_settings_file(dir: str, json: bool) -> Result<str, sim.Reply> needs
     let text = std.sys.Fs.read_text(path) catch {
         _ => return .Err(sim.error_reply("unreadable_settings", "fichier de réglages absent ou illisible (UTF-8 attendu) : $path", json))
     }
-    if text.len() > SETTINGS_LIMIT {
-        return .Err(sim.error_reply("unreadable_settings", "fichier de réglages de plus de $SETTINGS_LIMIT octets : $path", json))
+    if text.len() > ARGUMENT_LIMIT {
+        return .Err(sim.error_reply("unreadable_settings", "fichier de réglages de plus de $ARGUMENT_LIMIT octets : $path", json))
     }
     // Un argument s'arrête au premier octet nul : la fin du fichier se perdrait.
     for i in 0..text.len() {
@@ -79,11 +80,17 @@ priv fn check_args(settings_text: str, json: bool) -> Vec<str> {
     check
 }
 
+/// Le programme natif du jeu contrôle les réglages `text` ; son refus est sa réponse.
+priv fn check_settings(binary: str, text: str, json: bool) -> Result<(), sim.Reply> needs { std.sys.Process } {
+    let reply = launch_game(binary, check_args(text, json), .None, json)
+    if reply.code != 0 { return .Err(reply) }
+    .Ok(())
+}
+
 /// Valide les réglages par le programme natif, compilé dans `native`, puis compile le jeu en WebAssembly dans `out`.
 priv fn compile_wasm(dir: str, settings_text: str, json: bool, native: str, out: str) -> Result<(), sim.Reply> needs { std.sys.Process } {
     if compile(dir, ["-o", native.clone()], json) is .Err(reply) { return .Err(reply.clone()) }
-    let checked = launch_game(std.path.join(dir, native), check_args(settings_text, json), .None, json)
-    if checked.code != 0 { return .Err(checked) }
+    if check_settings(std.path.join(dir, native), settings_text, json) is .Err(reply) { return .Err(reply.clone()) }
     let target = ["--target", "wasm32-unknown-unknown", "--emit", "cdylib", "-o"].to_vec()
     target.push(out.clone())
     compile(dir, target, json)
@@ -138,7 +145,7 @@ priv fn relay(status: std.sys.Exit, stdout: str, stderr: str, json: bool) -> sim
     sim.Reply { code, out: stdout.clone() }
 }
 
-pub fn cli(args: Vec<str>) -> sim.Reply needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+pub fn cli(args: Vec<str>) -> sim.Reply needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio } {
     let json = args.contains("--json")
     let words: Vec<str> = []
     for arg in args {
@@ -146,6 +153,15 @@ pub fn cli(args: Vec<str>) -> sim.Reply needs { std.sys.Clock, std.sys.Env, std.
     }
     if words.is_empty() { return sim.error_reply("missing_argument", USAGE.clone(), json) }
     let command = words[0].clone()
+    if command == "wait" {
+        if words.len() > 1 { return sim.error_reply("unknown_argument", "argument inconnu : ${words[1]}. $USAGE", json) }
+        return wait(json)
+    }
+    if command == "send" {
+        if words.len() < 3 { return sim.error_reply("missing_argument", "argument manquant : la demande et ses versions. $USAGE", json) }
+        if words.len() > 3 { return sim.error_reply("unknown_argument", "argument inconnu : ${words[3]}. $USAGE", json) }
+        return send(words[1], words[2], json)
+    }
     if command == "new" {
         if words.len() < 2 { return sim.error_reply("missing_argument", "argument manquant : le nom du jeu. $USAGE", json) }
         if words.len() > 2 { return sim.error_reply("unknown_argument", "argument inconnu : ${words[2]}. $USAGE", json) }
@@ -155,8 +171,8 @@ pub fn cli(args: Vec<str>) -> sim.Reply needs { std.sys.Clock, std.sys.Env, std.
     if words.len() < 2 || words[1].starts_with("--") {
         return sim.error_reply("missing_argument", "argument manquant : le dossier du jeu. $USAGE", json)
     }
-    if words.contains("--settings") {
-        return sim.error_reply("unknown_argument", "argument inconnu : --settings (les réglages se lisent dans $SETTINGS_FILE)", json)
+    if words.contains("--settings") || words.contains("--versions") {
+        return sim.error_reply("unknown_argument", "argument inconnu : --settings ou --versions (les réglages se lisent dans $SETTINGS_FILE)", json)
     }
     if command != "run" && words.len() > 2 {
         return sim.error_reply("unknown_argument", "argument inconnu : ${words[2]}. $USAGE", json)
@@ -193,7 +209,7 @@ priv fn run_args(words: Vec<str>, json: bool) -> Vec<str> {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled, http.DnsLookup, http.Client.Reactor(local_client()) } {
         let reply = cli(std.os.args())
         std.sys.Stdio.write_out(std.bytes.of_str(reply.out)) catch { std.sys.IoError { .. } => return 1 }
         reply.code

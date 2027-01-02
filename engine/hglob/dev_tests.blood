@@ -62,10 +62,17 @@ test "a configuration hglob cannot read as meant is an error that names the file
 
 test "every request without the secret is refused, and the link serves the game" {
     let news = News { launch: "l1", settings_text: "vie = 3\n", error: .None }
-    let watched = std.sync.Mutex.new(SettingsState { seen: "", news })
+    let watched = std.sync.Mutex.new(DevState { seen: "", news, requests: Requests.new("l1") })
     defer drop_watched(move watched)
     let files = Files { secret: "s3cr3t-s3cr3t-s3cr3t", launch: "l1", wasm: [0u8, 97u8] }
-    provide { std.sys.Random.Fixed, http.SseHub.Memory(http.SseHubConfig {}), DevServer(files, watched) } {
+    provide { std.sys.Host } {
+    provide { std.sys.Random.Fixed, http.SseHub.Memory(http.SseHubConfig {}), DevServer(files, "jeu", "jeu/programme", watched) } {
+        // L'agent et la page passent aussi par le secret, corps compris.
+        assert http.call_exchange(http.TestReq.post("/attente")).status == 403
+        assert http.call_exchange(http.TestReq.post("/s3cr3t-s3cr3t-s3cr3t/attente")).status == 200
+        assert http.call_exchange(http.TestReq.post("/s3cr3t-s3cr3t-s3cr3t/demandes")).status == 400
+        assert http.call_exchange(http.TestReq.get("/s3cr3t-s3cr3t-s3cr3t/demandes/1?l0")).body_text()?.contains("autre lancement")
+        assert http.call_exchange(http.TestReq.get("/s3cr3t-s3cr3t-s3cr3t/demandes/1?l1")).body_text()?.contains("demande inconnue")
         for target in ["/", "/jeu.wasm", "/reglages.toml", "/nouvelles", "/s3cr3t-s3cr3t-s3cr3t", "/s3cr3t-s3cr3t-s3cr3T/",
             "/autre/s3cr3t-s3cr3t-s3cr3t/", "/?secret=s3cr3t-s3cr3t-s3cr3t"] {
             assert http.call_exchange(http.TestReq.get(target)).status == 403
@@ -76,13 +83,14 @@ test "every request without the secret is refused, and the link serves the game"
             assert http.call_exchange(http.TestReq.get(target)).status == 200
         }
         assert http.call_exchange(http.TestReq.get("/s3cr3t-s3cr3t-s3cr3t/ailleurs")).status == 404
-    } catch { std.sys.IoError { .. } => assert false }
+    } catch { std.sys.IoError { .. } => assert false, std.Malformed { .. } => assert false }
+    }
 }
 
 priv fn refuses_bad(text: str) -> Result<(), str> { if text == "bad" { .Err("vie : valeur refusée") } else { .Ok(()) } }
 
 test "a refused or unreadable settings file keeps the last valid settings until it is fixed" {
-    let watched = SettingsState { seen: "ok:a", news: News { launch: "l1", settings_text: "a", error: .None } }
+    let watched = DevState { seen: "ok:a", requests: Requests.new("l1"), news: News { launch: "l1", settings_text: "a", error: .None } }
     assert !refresh(mut watched, .Ok("a"), refuses_bad)
     assert refresh(mut watched, .Ok("bad"), refuses_bad)
     assert watched.news.settings_text == "a" && watched.news.error == (.Some("vie : valeur refusée"))
@@ -91,6 +99,12 @@ test "a refused or unreadable settings file keeps the last valid settings until 
     assert watched.news.settings_text == "a" && watched.news.error == (.Some("fichier absent"))
     assert refresh(mut watched, .Ok("b"), refuses_bad)
     assert watched.news.settings_text == "b" && watched.news.error.is_none()
+}
+
+test "settings adopted from a kept version are not read again" {
+    let state = dev_state("l1", "a")
+    adopt(mut state, "b")
+    assert !refresh(mut state, .Ok("b"), refuses_bad) && state.news.settings_text == "b"
 }
 
 test "an open machine gives one link per address, a closed one only its own" {

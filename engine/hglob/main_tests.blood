@@ -1,13 +1,13 @@
 namespace hglob
 
-fn call(line: str) -> sim.Reply needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+fn call(line: str) -> sim.Reply needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio } {
     let args: Vec<str> = []
     for word in line.split(" ") { args.push(word.clone()) }
     cli(args)
 }
 
 test "a missing or unknown command or game is an error a program can read" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled, http.DnsLookup, http.Client.Reactor(local_client()) } {
         assert call("--json").out.contains("\"code\":\"missing_argument\"")
         assert call("walk --json").out.contains("\"code\":\"unknown_command\"")
         assert call("run --json").out.contains("\"code\":\"missing_argument\"")
@@ -30,7 +30,7 @@ test "a game that crashes is an error a program can read, never an empty reply" 
 }
 
 test "a settings file that cannot be handed to the game is an error before anything is built" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled, http.DnsLookup, http.Client.Reactor(local_client()) } {
         provide { std.sys.MemFs } {
             std.sys.Fs.make_dir_all("jeu") catch { std.sys.IoError { .. } => assert false }
             std.sys.Fs.write("jeu/package.blood", []) catch { std.sys.IoError { .. } => assert false }
@@ -49,7 +49,7 @@ test "a settings file that cannot be handed to the game is an error before anyth
 }
 
 test "build refuses what it cannot build before writing anything" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled, http.DnsLookup, http.Client.Reactor(local_client()) } {
         assert call("build --json").out.contains("\"code\":\"missing_argument\"")
         assert call("build nowhere --json").out.contains("\"code\":\"unknown_game\"")
         assert call("build nowhere --seed 1 --json").out.contains("\"code\":\"unknown_argument\"")

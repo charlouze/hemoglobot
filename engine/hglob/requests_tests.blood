@@ -1,0 +1,84 @@
+namespace hglob
+
+priv fn posted(phrase: str) -> str {
+    "{\"phrase\":\"$phrase\",\"object\":{\"object_id\":3,\"name\":\"microbe\",\"settings\":[{\"path\":\"a.b\",\"value\":\"1\"}]},\"history\":[],\"replay\":{\"seed\":1,\"ticks_per_second\":60,\"settings\":\"a.b = 1\",\"changes\":[{\"tick\":0,\"settings\":\"a.b = 2\"}],\"actions\":[]}}"
+}
+
+priv const VERSIONS: str = "[{\"name\":\"A\",\"settings\":{\"a.b\":3}},{\"name\":\"B\",\"settings\":{\"a.b\":4}}]"
+
+/// Un appel au serveur, dont le jeu accepte toute liste de versions et dont l'écriture échoue sur `fails`.
+priv fn exchange(mut requests: Requests, method: str, path: str, body: str, fails: bool) -> HttpAnswer {
+    route(mut requests, Call { method: method.clone(), path: path.clone(), launch: "l1", body: body.clone() }, |settings: str, text: str| -> Result<Vec<sim.Version>, sim.Reply> {
+        // Les réglages à la pause sont ceux du dernier changement.
+        if settings != "a.b = 2" || text == "bad" { return .Err(sim.error_reply("invalid_versions", "refusées", true)) }
+        .Ok(std.json.decode<Vec<sim.Version>>(text) catch { std.json.Bad { .. } => [] })
+    }, |version: sim.Version| -> Result<str, str> {
+        if fails { .Err("disque plein") } else { .Ok("news:${version.name}") }
+    })
+}
+
+priv fn code_of(answer: HttpAnswer) -> str {
+    for code in ["unknown_request", "request_closed", "request_answered", "invalid_versions", "write_failed", "invalid_request", "request_unanswered"] {
+        if answer.body.contains("\"code\":\"$code\"") { return code.clone() }
+    }
+    "${answer.status}"
+}
+
+test "a request goes to one agent only, the oldest first, and waits for one to listen" {
+    let requests = Requests.new("l1")
+    assert exchange(mut requests, "POST", "demandes", posted("mou"), false).body == "{\"id\":1}"
+    assert exchange(mut requests, "GET", "demandes/1", "", false).body == "{\"state\":\"Pending\",\"listening\":false,\"versions\":[]}"
+    assert exchange(mut requests, "POST", "demandes", posted("vif"), false).body == "{\"id\":2}"
+    let first = exchange(mut requests, "POST", "attente", "", false).body
+    assert first.starts_with("{\"id\":1,\"phrase\":\"mou\",\"object\":{\"object_id\":3,") && first.contains("\"replay\":{\"seed\":1,")
+    assert exchange(mut requests, "POST", "attente", "", false).body.contains("\"phrase\":\"vif\"")
+    assert exchange(mut requests, "POST", "attente", "", false).body == "{}"
+    assert exchange(mut requests, "GET", "demandes/1", "", false).body == "{\"state\":\"Delivered\",\"listening\":true,\"versions\":[]}"
+    // Sans nouvel appel de `wait`, plus personne n'écoute.
+    for _ in 0..LISTENING_TURNS { requests.turn() }
+    assert exchange(mut requests, "GET", "demandes/2", "", false).body.contains("\"listening\":false")
+}
+
+test "a page of another launch does not touch a request" {
+    let requests = Requests.new("l2")
+    let _ = exchange(mut requests, "POST", "demandes", posted("mou"), false)
+    for path in ["demandes/1", "demandes/1/choix", "demandes/1/abandon"] {
+        assert code_of(exchange(mut requests, "POST", path, "0", false)) == "unknown_request"
+    }
+    // L'agent ne nomme aucun lancement.
+    assert exchange(mut requests, "POST", "demandes/1/versions", VERSIONS, false).status == 200
+}
+
+test "send answers once, and the page gets each version with its whole settings" {
+    let requests = Requests.new("l1")
+    let _ = exchange(mut requests, "POST", "demandes", posted("mou"), false)
+    assert code_of(exchange(mut requests, "POST", "demandes/9/versions", VERSIONS, false)) == "unknown_request"
+    assert code_of(exchange(mut requests, "POST", "demandes/1/versions", "bad", false)) == "invalid_versions"
+    assert exchange(mut requests, "GET", "demandes/1", "", false).body.contains("\"versions\":[]")
+    assert exchange(mut requests, "POST", "demandes/1/versions", VERSIONS, false).body == "{\"id\":1,\"versions\":2}"
+    assert exchange(mut requests, "GET", "demandes/1", "", false).body.contains("\"versions\":[{\"name\":\"A\",\"settings\":\"a.b = 3\"},{\"name\":\"B\",\"settings\":\"a.b = 4\"}]")
+    assert code_of(exchange(mut requests, "POST", "demandes/1/versions", "bad", false)) == "request_answered"
+    // Répondue avant d'être remise, elle ne part plus à un agent.
+    assert exchange(mut requests, "POST", "attente", "", false).body == "{}"
+}
+
+test "a failed write leaves the choice open, and a kept version closes the request" {
+    let requests = Requests.new("l1")
+    let _ = exchange(mut requests, "POST", "demandes", posted("mou"), false)
+    assert code_of(exchange(mut requests, "POST", "demandes/1/choix", "0", false)) == "request_unanswered"
+    let _ = exchange(mut requests, "POST", "demandes/1/versions", VERSIONS, false)
+    assert code_of(exchange(mut requests, "POST", "demandes/1/choix", "0", true)) == "write_failed"
+    assert exchange(mut requests, "GET", "demandes/1", "", false).body.contains("\"state\":\"Answered\"")
+    assert exchange(mut requests, "POST", "demandes/1/choix", "1", false).body == "news:B"
+    assert exchange(mut requests, "GET", "demandes/1", "", false).body.contains("\"state\":\"Closed\"")
+    assert code_of(exchange(mut requests, "POST", "demandes/1/versions", VERSIONS, false)) == "request_closed"
+}
+
+test "an abandoned request is never delivered nor answered" {
+    let requests = Requests.new("l1")
+    let _ = exchange(mut requests, "POST", "demandes", posted("mou"), false)
+    assert exchange(mut requests, "POST", "demandes/1/abandon", "", false).body.contains("\"state\":\"Closed\"")
+    assert exchange(mut requests, "POST", "attente", "", false).body == "{}"
+    assert code_of(exchange(mut requests, "POST", "demandes/1/versions", VERSIONS, false)) == "request_closed"
+    assert code_of(exchange(mut requests, "POST", "demandes", "{}", false)) == "invalid_request"
+}

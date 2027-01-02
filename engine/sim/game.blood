@@ -54,6 +54,9 @@ pub struct Event {
     pub object_id: u64
 }
 
+/// L'événement sur une ligne, comme l'écrivent `run` et `wait`.
+pub fn Event.line(event: Event) -> str { "tick ${event.tick} : ${event.kind} (${event.id}), cause : ${std.json.encode(event.cause)}" }
+
 /// Un effet commun, que la page joue sur un objet sans toucher à la simulation. `Shake` secoue tout l'écran.
 @derive(Copy, Eq, std.Json)
 pub enum Effect {
