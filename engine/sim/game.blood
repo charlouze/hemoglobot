@@ -50,6 +50,16 @@ pub struct Event {
     pub tick: u64
     pub kind: str
     pub cause: Cause
+    /// L'objet que l'événement concerne, nommé par le numéro de l'événement qui l'a créé.
+    pub object_id: u64
+}
+
+/// Un effet commun, que la page joue sur un objet sans toucher à la simulation. `Shake` secoue tout l'écran.
+@derive(Copy, Eq, std.Json)
+pub enum Effect {
+    Flash
+    Explosion
+    Shake
 }
 
 /// Les événements du tick en cours, que le jeu émet.
@@ -59,8 +69,14 @@ pub struct Events {
     pub list: Vec<Event>
 }
 
+/// Un événement qui crée un objet : il le concerne, et lui donne son numéro.
 pub fn Events.emit(mut events: Events, kind: str, cause: Cause) -> Event {
-    let event = Event { id: events.next_id, tick: events.tick, kind: kind.clone(), cause }
+    events.emit_on(kind, cause, events.next_id)
+}
+
+/// Un événement qui concerne un objet déjà présent.
+pub fn Events.emit_on(mut events: Events, kind: str, cause: Cause, object_id: u64) -> Event {
+    let event = Event { id: events.next_id, tick: events.tick, kind: kind.clone(), cause, object_id }
     events.next_id += 1
     events.list.push(event.clone())
     event
@@ -152,4 +168,6 @@ pub trait Game<S> {
     fn player(game: Self, state: S) -> (i32, i32)
     /// Le dessin, de l'arrière vers l'avant.
     fn draw(game: Self, state: S) -> Vec<Shape>
+    /// Les effets que déclenche un événement, joués sur son objet. `state` est celui d'après le tick.
+    fn effects(game: Self, state: S, event: Event) -> Vec<Effect> { [] }
 }

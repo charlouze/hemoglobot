@@ -31,6 +31,11 @@ WebAssembly.instantiate = async (...args) => {
   const exports = { ...game, hg };
   return { instance: { exports } };
 };
+// Ce que la page peint et où elle place l'écran du jeu, pour voir les effets.
+window.painted = { fills: new Set(), places: new Set() };
+const { fill, translate } = CanvasRenderingContext2D.prototype;
+CanvasRenderingContext2D.prototype.fill = function (...args) { painted.fills.add(this.fillStyle); return fill.apply(this, args); };
+CanvasRenderingContext2D.prototype.translate = function (x, y) { painted.places.add(x + ' ' + y); return translate.call(this, x, y); };
 // Une machine lente : une image toutes les 200 ms.
 if (location.search.includes('slow')) {
   window.requestAnimationFrame = (draw) => setTimeout(() => { if (window.probe) window.probe.frames += 1; draw(performance.now()); }, 200);
@@ -63,7 +68,7 @@ const mouse = (type, { x, y }) => send('Input.dispatchMouseEvent', { type, x, y,
 const touch = (type, ...points) => send('Input.dispatchTouchEvent', { type, touchPoints: points });
 
 // Rejoue avec `hglob run` ce que la page a joué, et compare les hash.
-async function assertSameHash() {
+async function assertSameHash(cwd = ROOT) {
   const page = await evaluate('({ seed: probe.seed, actions: probe.actions, hash: probe.hash(), tick: probe.drawing.tick })');
   assert.equal(page.actions.length, page.tick, 'un tick par action, aucun sauté');
   const holds = [];
@@ -73,7 +78,7 @@ async function assertSameHash() {
     else holds.push({ ticks: 1, x: x / ONE, y: y / ONE });
   }
   const run = JSON.parse(execFileSync(hglob, ['run', GAME, '--seed', String(page.seed), '--ticks', String(page.tick),
-    '--actions', JSON.stringify(holds), '--json'], { cwd: ROOT, encoding: 'utf8' }));
+    '--actions', JSON.stringify(holds), '--json'], { cwd, encoding: 'utf8' }));
   assert.equal(run.hash, page.hash);
 }
 
@@ -217,17 +222,44 @@ test('the finger that starts a new playthrough leads Leuko at once, and a second
   await send('Emulation.clearDeviceMetricsOverride');
 });
 
+test('hits flash, destructions explode and a hit on Leuko shakes the screen, unless motion is reduced', async () => {
+  settings = (await readFile(join(ROOT, GAME, 'reglages.toml'), 'utf8'))
+    .replace(/^vie = 3(?= .*tirs)/m, 'vie = 1').replace(/^intervalle = 60 /m, 'intervalle = 20 ');
+  const copy = await copyWith('effects', settings);
+  for (const motion of ['no-preference', 'reduce']) {
+    await send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: motion }] });
+    await open('seed=1');
+    await until('probe.drawing.over', 30000);
+    await sleep(300);
+    const { fills, places } = await evaluate('({ fills: [...painted.fills], places: painted.places.size })');
+    assert.ok(fills.includes('#ffffff'), `flash : ${fills}`);
+    assert.ok(fills.includes('#ffd27a'), `explosion : ${fills}`);
+    if (motion === 'reduce') assert.equal(places, 1, 'l’écran ne tremble pas');
+    else assert.ok(places > 1, 'l’écran tremble');
+    // `hglob run` n'a pas d'effets : la partie est la même.
+    await assertSameHash(copy);
+  }
+  await send('Emulation.setEmulatedMedia', { features: [] });
+  settings = undefined;
+});
+
 test('a page that cannot load its game says so', async () => {
   await send('Page.navigate', { url: url.replace('/leuko', '/nowhere/') });
   await until('document.querySelector("div")?.hidden === false');
   errors.length = 0;
 });
 
-test('settings the Engine refuses make the build fail', async () => {
-  const copy = join(dir, 'copy');
+// Une copie du dépôt, pour que `hglob` y lise d'autres réglages.
+async function copyWith(name, text) {
+  const copy = join(dir, name);
   for (const part of ['workspace.blood', 'package.lock', 'engine', GAME]) await cp(join(ROOT, part), join(copy, part), { recursive: true });
-  const file = join(copy, GAME, 'reglages.toml');
-  await writeFile(file, (await readFile(file, 'utf8')).replace(/^cadence = 8 /m, 'cadence = 0 '));
+  await writeFile(join(copy, GAME, 'reglages.toml'), text);
+  return copy;
+}
+
+test('settings the Engine refuses make the build fail', async () => {
+  const text = await readFile(join(ROOT, GAME, 'reglages.toml'), 'utf8');
+  const copy = await copyWith('copy', text.replace(/^cadence = 8 /m, 'cadence = 0 '));
   assert.throws(() => execFileSync(hglob, ['build', GAME, '--json'], { cwd: copy, encoding: 'utf8' }), (failure) => {
     assert.equal(JSON.parse(failure.stdout).error.code, 'invalid_setting');
     return true;

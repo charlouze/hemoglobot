@@ -115,7 +115,7 @@ priv fn fly_leuko_shots(mut state: LeukoState, settings: sim.Settings, mut event
         }
         if target is .Some(j) {
             let .Some(microbe) = state.microbes.slots[j].clone() else { continue }
-            let hit_event = events.emit("coup", .Event { id: shot.created_by.id })
+            let hit_event = events.emit_on("coup", .Event { id: shot.created_by.id }, microbe.created_by.id)
             microbe.hits += 1
             microbe.last_hit = hit_event.id
             state.microbes.slots[j] = .Some(move microbe)
@@ -132,7 +132,7 @@ priv fn settle_microbes(mut state: LeukoState, from_x: i32, from_y: i32, setting
         let .Some(microbe) = state.microbes.slots[i].clone() else { continue }
         // `hits > 0` va de soi : `microbe.vie` vaut au moins 1.
         if microbe.hits >= life {
-            let _ = events.emit("destruction", .Event { id: microbe.last_hit })
+            let _ = events.emit_on("destruction", .Event { id: microbe.last_hit }, microbe.created_by.id)
             state.microbes.slots[i] = .None
             continue
         }
@@ -144,7 +144,7 @@ priv fn settle_microbes(mut state: LeukoState, from_x: i32, from_y: i32, setting
             RADIUS + MICROBE_RADIUS,
         )
         if touching && !microbe.touching {
-            let _ = events.emit("coup", .Event { id: microbe.created_by.id })
+            let _ = events.emit_on("coup", .Event { id: microbe.created_by.id }, state.leuko.created_by.id)
             state.leuko.hits += 1
         }
         microbe.touching = touching
@@ -159,7 +159,7 @@ priv fn fly_microbe_shots(mut state: LeukoState, from_x: i32, from_y: i32, setti
         let next = moved(shot, speed)
         let hit = crosses(shot.x - from_x, shot.y - from_y, next.x - state.leuko.x, next.y - state.leuko.y, RADIUS)
         if hit {
-            let _ = events.emit("coup", .Event { id: shot.created_by.id })
+            let _ = events.emit_on("coup", .Event { id: shot.created_by.id }, state.leuko.created_by.id)
             state.leuko.hits += 1
         }
         state.microbe_shots.slots[i] = if hit || off_screen(next.x, next.y) { .None } else { .Some(move next) }
@@ -307,5 +307,13 @@ impl sim.Game<LeukoState> for LeukoGame {
             shapes.push(sim.Shape { object_id: object.created_by.id, x: object.x, y: object.y, radius, color })
         }
         shapes
+    }
+
+    fn effects(game: LeukoGame, state: LeukoState, event: sim.Event) -> Vec<sim.Effect> {
+        match event.kind {
+            "coup" => if event.object_id == state.leuko.created_by.id { [.Flash, .Shake] } else { [.Flash] }
+            "destruction" => [.Explosion]
+            _ => []
+        }
     }
 }

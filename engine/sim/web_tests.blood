@@ -16,7 +16,9 @@ impl Game<DotState> for Dot {
     fn step(game: Dot, mut state: DotState, action: Action, settings: Settings, mut random: Random, mut events: Events) {
         state.x += action.x * settings.get("dot.step")
         state.ticks += 1
+        let _ = events.emit_on("coup", .Start, 7)
     }
+    fn effects(game: Dot, state: DotState, event: Event) -> Vec<Effect> { [.Flash, .Shake] }
     fn is_over(game: Dot, state: DotState, settings: Settings) -> bool { state.ticks >= 3 }
     fn objects(game: Dot, state: DotState) -> Vec<GameObject> { [] }
     fn screen(game: Dot) -> Screen { Screen { width: 10, height: 20, color: "black" } }
@@ -37,7 +39,7 @@ test "the page starts a playthrough, steps it, draws it and reads the same hash 
     assert h != 0
     let _ = ask(WEB_STEP, h, 3, 0, "")
     let (_, drawing) = ask(WEB_DRAW, h, 0, 0, "")
-    assert drawing == "{\"tick\":1,\"ticks_per_second\":60,\"over\":false,\"screen\":{\"width\":10,\"height\":20,\"color\":\"black\"},\"player_x\":6,\"player_y\":0,\"shapes\":[{\"object_id\":7,\"x\":6,\"y\":0,\"radius\":1,\"color\":\"red\"}]}"
+    assert drawing == "{\"tick\":1,\"ticks_per_second\":60,\"over\":false,\"screen\":{\"width\":10,\"height\":20,\"color\":\"black\"},\"player_x\":6,\"player_y\":0,\"shapes\":[{\"object_id\":7,\"x\":6,\"y\":0,\"radius\":1,\"color\":\"red\"}],\"effects\":[{\"object_id\":7,\"kind\":\"Flash\"},{\"object_id\":7,\"kind\":\"Shake\"}]}"
     let settings = match read_settings(Dot {}.settings(), "dot.step = 2") {
         .Ok(settings) => settings
         .Err(_) => Settings { values: Map.new() }

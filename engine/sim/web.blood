@@ -1,6 +1,12 @@
 /// Jouer une partie pour la page : le programme WebAssembly d'un jeu exporte cette seule fonction.
 namespace sim
 
+@derive(Copy, std.Json)
+priv struct ObjectEffect {
+    object_id: u64
+    kind: Effect
+}
+
 @derive(std.Json)
 priv struct Drawing {
     tick: u64
@@ -10,6 +16,8 @@ priv struct Drawing {
     player_x: i32
     player_y: i32
     shapes: Vec<Shape>
+    /// Les effets des événements du dernier tick.
+    effects: Vec<ObjectEffect>
 }
 
 priv fn begin<S: std.Json + std.Storable, G: Game<S>>(game: G, seed: u64, settings_text: [u8]) -> u64 {
@@ -47,6 +55,10 @@ pub fn web<S: std.Json + std.Storable, G: Game<S>>(game: G, op: u32, h: u64, a: 
     if op != WEB_DRAW { return 0 }
     let text = std.hot.try_with_box<Playthrough<S>, str>(h) { playthrough =>
         let (player_x, player_y) = game.player(playthrough.state)
+        let effects: Vec<ObjectEffect> = []
+        for event in playthrough.events {
+            for kind in game.effects(playthrough.state, event) { effects.push(ObjectEffect { object_id: event.object_id, kind }) }
+        }
         std.json.encode(Drawing {
             tick: playthrough.tick,
             ticks_per_second: game.ticks_per_second(),
@@ -55,6 +67,7 @@ pub fn web<S: std.Json + std.Storable, G: Game<S>>(game: G, op: u32, h: u64, a: 
             player_x,
             player_y,
             shapes: game.draw(playthrough.state),
+            effects,
         })
     } ?? ""
     if text.len() > out.len() { return 0 }

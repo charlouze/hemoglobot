@@ -57,7 +57,7 @@ fn microbe_shots(state: LeukoState) -> Vec<Shot> {
 
 /// Pose un microbe dans la partie, à un endroit choisi.
 fn place(mut p: sim.Playthrough<LeukoState>, x: i32, y: i32) -> u64 {
-    let created_by = sim.Event { id: p.next_event_id, tick: p.tick, kind: "arrivée", cause: .Start }
+    let created_by = sim.Event { id: p.next_event_id, tick: p.tick, kind: "arrivée", cause: .Start, object_id: p.next_event_id }
     p.next_event_id += 1
     let _ = p.state.microbes.insert(Microbe { x: x * sim.ONE, y: y * sim.ONE, hits: 0, last_hit: 0, ticks_since_shot: 0, touching: false, created_by: created_by.clone() })
     created_by.id
@@ -317,6 +317,52 @@ test "on many seeds and actions, Leuko stays on screen, no live shot leaves it, 
     }
     // Les parties ont bien connu des coups et des fins.
     assert hits > 0 && ended > 0
+}
+
+/// Les effets que déclenchent les événements du dernier tick, avec l'objet de chacun.
+fn effects(p: sim.Playthrough<LeukoState>) -> Vec<(u64, sim.Effect)> {
+    let out: Vec<(u64, sim.Effect)> = []
+    for event in p.events {
+        for played in (LeukoGame {}.effects(p.state, event)) { out.push((event.object_id, played)) }
+    }
+    out
+}
+
+test "a hit object flashes, a destroyed one explodes, and a hit on Leuko also shakes the screen" {
+    let p = begin(1)
+    p.settings.values.insert("microbe.vitesse", 0)
+    p.settings.values.insert("leuko.cadence", 600)
+    p.settings.values.insert("microbe.cadence", 30)
+    let id = place(mut p, 180, 300)
+    let _ = p.state.leuko_shots.insert(Shot { x: 180 * sim.ONE, y: 320 * sim.ONE, dx: 0, dy: -sim.ONE, created_by: p.state.leuko.created_by.clone() })
+    sim.advance(LeukoGame {}, mut p, still())
+    assert effects(p) == [(id, sim.Effect.Flash)]
+    p.settings.values.insert("microbe.vie", 1)
+    sim.advance(LeukoGame {}, mut p, still())
+    assert effects(p) == [(id, sim.Effect.Explosion)]
+    let q = begin(1)
+    q.settings.values.insert("microbe.vitesse", 0)
+    q.settings.values.insert("leuko.cadence", 600)
+    q.settings.values.insert("microbe.cadence", 30)
+    let _ = place(mut q, 180, 400)
+    let .Some(_) = wait_for(mut q, "coup") else {
+        assert false
+        return
+    }
+    let leuko = q.state.leuko.created_by.id
+    assert effects(q) == [(leuko, sim.Effect.Flash), (leuko, sim.Effect.Shake)]
+}
+
+test "a microbe that touches Leuko makes Leuko flash, not itself" {
+    let p = begin(1)
+    p.settings.values.insert("leuko.cadence", 600)
+    p.settings.values.insert("microbe.vitesse", 20 * sim.ONE)
+    let _ = place(mut p, 180, 400)
+    let .Some(hit) = wait_for(mut p, "coup") else {
+        assert false
+        return
+    }
+    assert hit.object_id == p.state.leuko.created_by.id
 }
 
 test "every setting of Leuko is refused by its name when its value is invalid" {
