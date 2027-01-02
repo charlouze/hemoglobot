@@ -3,6 +3,27 @@ namespace hglob
 
 priv const USAGE: str = "usage : hglob run <dossier du jeu> --seed N --ticks N [--actions JSON] [--json]"
 
+/// Le fichier de réglages d'un jeu, à la racine de son dossier.
+priv const SETTINGS_FILE: str = "reglages.toml"
+// shortcut: le texte des réglages passe en argument, que Linux borne à 128 Kio ; le passer par un fichier s'il en faut plus.
+priv const SETTINGS_LIMIT: u64 = 100000
+
+/// Le texte des réglages, tel que le programme du jeu peut le recevoir en argument.
+priv fn read_settings_file(dir: str, json: bool) -> Result<str, sim.Reply> needs { std.sys.Fs } {
+    let path = std.path.join(dir, SETTINGS_FILE)
+    let text = std.sys.Fs.read_text(path) catch {
+        _ => return .Err(sim.error_reply("unreadable_settings", "fichier de réglages absent ou illisible (UTF-8 attendu) : $path", json))
+    }
+    if text.len() > SETTINGS_LIMIT {
+        return .Err(sim.error_reply("unreadable_settings", "fichier de réglages de plus de $SETTINGS_LIMIT octets : $path", json))
+    }
+    // Un argument s'arrête au premier octet nul : la fin du fichier se perdrait.
+    for i in 0..text.len() {
+        if text.byte(i) == 0 { return .Err(sim.error_reply("invalid_toml", "TOML mal écrit, octet nul dans $path", json)) }
+    }
+    .Ok(text)
+}
+
 /// Compile le programme natif du jeu et lui passe les arguments de `run`.
 priv fn run_game(dir: str, args: Vec<str>, json: bool) -> sim.Reply needs { std.sys.Process } {
     let binary = std.path.join(dir, ".blood/hglob/jeu")
@@ -46,10 +67,17 @@ pub fn cli(args: Vec<str>) -> sim.Reply needs { std.sys.Fs, std.sys.Process } {
     if words.len() < 2 || words[1].starts_with("--") {
         return sim.error_reply("missing_argument", "argument manquant : le dossier du jeu. $USAGE", json)
     }
+    if words.contains("--settings") {
+        return sim.error_reply("unknown_argument", "argument inconnu : --settings (les réglages se lisent dans $SETTINGS_FILE)", json)
+    }
     let dir = words[1].clone()
     let exists = std.sys.Fs.exists(std.path.join(dir, "package.blood")) catch { std.sys.IoError { .. } => false }
     if !exists { return sim.error_reply("unknown_game", "jeu inconnu : $dir", json) }
-    let rest: Vec<str> = []
+    let settings_text = match read_settings_file(dir, json) {
+        .Ok(text) => text
+        .Err(reply) => return reply
+    }
+    let rest: Vec<str> = ["--settings", settings_text.clone()]
     if json { rest.push("--json") }
     for i in 2..words.len() { rest.push(words[i].clone()) }
     run_game(dir, rest, json)

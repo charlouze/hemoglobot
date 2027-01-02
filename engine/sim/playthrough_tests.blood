@@ -12,7 +12,7 @@ struct ProbeState {
 
 impl Game<ProbeState> for Probe {
     fn settings(game: Probe) -> Vec<Setting> {
-        [Setting { path: "sonde.pas", kind: .Int, min: 1, max: 9, default: 3 }]
+        [Setting { path: "sonde.pas", kind: .Int, min: 1, max: 9 }]
     }
     fn start(game: Probe, settings: Settings, mut events: Events) -> ProbeState {
         let _ = events.emit("debut", .Start)
@@ -28,12 +28,18 @@ impl Game<ProbeState> for Probe {
     fn objects(game: Probe, state: ProbeState) -> Vec<GameObject> { [] }
 }
 
+fn probe_settings() -> Settings {
+    let values: Map<str, i32> = Map.new()
+    values.insert("sonde.pas", 3)
+    Settings { values }
+}
+
 test "a game that picks no frequency runs at 60 ticks per second" {
     assert Probe {}.ticks_per_second() == 60
 }
 
 test "a playthrough advances tick by tick with the declared settings" {
-    let p = start(Probe {}, 7)
+    let p = start(Probe {}, 7, probe_settings())
     assert p.events.len() == 1
     advance(Probe {}, mut p, Action { x: ONE, y: 0 })
     advance(Probe {}, mut p, Action { x: ONE, y: 0 })
@@ -44,9 +50,9 @@ test "a playthrough advances tick by tick with the declared settings" {
 }
 
 test "the same seed and actions give the same hash, another seed does not" {
-    let a = start(Probe {}, 7)
-    let b = start(Probe {}, 7)
-    let c = start(Probe {}, 8)
+    let a = start(Probe {}, 7, probe_settings())
+    let b = start(Probe {}, 7, probe_settings())
+    let c = start(Probe {}, 8, probe_settings())
     for _ in 0..5 {
         advance(Probe {}, mut a, Action { x: 0, y: 0 })
         advance(Probe {}, mut b, Action { x: 0, y: 0 })

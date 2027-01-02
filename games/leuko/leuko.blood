@@ -39,9 +39,9 @@ priv fn move_within(from: i32, by: i32, speed: i32, end: i32) -> i32 {
 impl sim.Game<LeukoState> for LeukoGame {
     fn settings(game: LeukoGame) -> Vec<sim.Setting> {
         [
-            sim.Setting { path: "leuko.vitesse", kind: .Decimal, min: sim.ONE / 2, max: 20 * sim.ONE, default: 5 * sim.ONE }
-            sim.Setting { path: "leuko.cadence", kind: .Int, min: 1, max: 600, default: 8 }
-            sim.Setting { path: "tir.vitesse", kind: .Decimal, min: sim.ONE, max: 40 * sim.ONE, default: 10 * sim.ONE }
+            sim.Setting { path: "leuko.vitesse", kind: .Decimal, min: sim.ONE / 2, max: 20 * sim.ONE }
+            sim.Setting { path: "leuko.cadence", kind: .Int, min: 1, max: 600 }
+            sim.Setting { path: "tir.vitesse", kind: .Decimal, min: sim.ONE, max: 40 * sim.ONE }
         ]
     }
 

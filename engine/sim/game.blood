@@ -17,13 +17,12 @@ pub enum Setting.Kind {
     Decimal
 }
 
-/// La déclaration d'un réglage. `min`, `max` et `default` sont en virgule fixe pour un `Decimal`.
+/// La déclaration d'un réglage. `min` et `max` sont en virgule fixe pour un `Decimal`.
 pub struct Setting {
     pub path: str
     pub kind: Setting.Kind
     pub min: i32
     pub max: i32
-    pub default: i32
 }
 
 @derive(std.Json)

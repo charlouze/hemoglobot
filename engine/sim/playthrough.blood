@@ -12,10 +12,7 @@ pub struct Playthrough<S> {
     pub events: Vec<Event>
 }
 
-pub fn start<S, G: Game<S>>(game: G, seed: u64) -> Playthrough<S> {
-    let values: Map<str, i32> = Map.new()
-    for setting in game.settings() { values.insert(setting.path.clone(), setting.default) }
-    let settings = Settings { values }
+pub fn start<S, G: Game<S>>(game: G, seed: u64, move settings: Settings) -> Playthrough<S> {
     let events = Events { tick: 0, next_id: 0, list: [] }
     let state = game.start(settings, mut events)
     Playthrough { seed, tick: 0, next_event_id: events.next_id, settings, state, events: events.list.clone() }

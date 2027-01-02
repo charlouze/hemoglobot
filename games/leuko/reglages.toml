@@ -1,0 +1,8 @@
+# Les réglages de Leuko. Les distances sont en points d'un écran de 360 sur 640.
+
+[leuko]
+vitesse = 5.0  # points par tick, de 0.5 à 20
+cadence = 8    # ticks entre deux tirs, de 1 à 600
+
+[tir]
+vitesse = 10.0 # points par tick, de 1 à 40

@@ -38,3 +38,8 @@ _Code_: `GameObject`
 Un fait survenu à un tick, avec sa cause.
 _Avoid_: message, signal
 _Code_: `Event`
+
+**Réglage** :
+Une valeur nommée qu'un jeu laisse changer sans toucher à son code.
+_Avoid_: paramètre, donnée, configuration
+_Code_: `Setting`

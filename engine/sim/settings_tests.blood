@@ -1,0 +1,68 @@
+namespace sim
+
+fn declared() -> Vec<Setting> {
+    [
+        Setting { path: "sonde.pas", kind: .Int, min: 1, max: 9 }
+        Setting { path: "sonde.vitesse", kind: .Decimal, min: ONE / 2, max: 20 * ONE }
+    ]
+}
+
+/// Les réglages lus, ou aucun : `get` arrête alors le test.
+fn accepted(text: str) -> Settings {
+    match read_settings(declared(), text) {
+        .Ok(settings) => settings
+        .Err(_) => Settings { values: Map.new() }
+    }
+}
+
+fn refusal(text: str) -> str {
+    match read_settings(declared(), text) {
+        .Ok(_) => ""
+        .Err(refused) => "${refused.code}\n${refused.message}"
+    }
+}
+
+test "settings are read from TOML, a decimal one converted to fixed point" {
+    let settings = accepted("[sonde]\nvitesse = 2.5\npas = 3 # commentaire\n")
+    assert settings.get("sonde.pas") == 3
+    assert settings.get("sonde.vitesse") == 5 * ONE / 2
+    assert accepted("\u{FEFF}sonde = { pas = 2, vitesse = 1 }").get("sonde.pas") == 2
+    let whole = accepted("sonde = { pas = 9, vitesse = 20 }")
+    assert whole.get("sonde.vitesse") == 20 * ONE
+}
+
+test "the order of the file does not change the settings, nor the hash" {
+    let a = accepted("[sonde]\npas = 3\nvitesse = 2.5\n")
+    let b = accepted("[sonde]\nvitesse = 2.5\npas = 3\n")
+    assert a.get("sonde.pas") == 3
+    assert std.json.encode(a) == std.json.encode(b)
+}
+
+test "a refused value names the setting and what is expected" {
+    let integer = "invalid_setting\nsonde.pas : valeur refusée, attendu un entier de 1 à 9"
+    for value in ["0", "10", "2.0", "\"3\"", "true", "[3]", "{ a = 1 }", "99999999999"] {
+        assert refusal("sonde.pas = $value\nsonde.vitesse = 1") == integer
+    }
+    let decimal = "invalid_setting\nsonde.vitesse : valeur refusée, attendu un nombre de 0.5 à 20"
+    for value in ["0.4", "20.5", "21", "nan", "inf", "-inf", "\"vite\"", "9223372036854775807"] {
+        assert refusal("sonde.pas = 1\nsonde.vitesse = $value") == decimal
+    }
+}
+
+test "every unknown and missing setting is named, all at once" {
+    let known = "attendu l'un de : sonde.pas, sonde.vitesse"
+    assert refusal("[sonde]\npas = 1\nvitess = 1\n[autre]\n") ==
+        "invalid_setting\nsonde.vitess : réglage inconnu, $known\nautre : réglage inconnu, $known\nsonde.vitesse : réglage manquant, attendu un nombre de 0.5 à 20"
+    let quoted = refusal("\"sonde.pas\" = 1\n[sonde]\npas = 2\nvitesse = 1\n")
+    assert quoted == "invalid_setting\n\"sonde.pas\" : réglage inconnu, $known"
+    assert refusal("sonde = 3").contains("sonde : réglage inconnu")
+}
+
+test "badly written TOML is an error that says where, never a crash" {
+    let reply = refusal("[sonde]\npas = \n")
+    assert reply.starts_with("invalid_toml\nTOML mal écrit à la ligne 2, colonne 7")
+    assert refusal("pas = 1\npas = 2").starts_with("invalid_toml\n")
+    let deep = "a = "
+    for _ in 0..5000 { deep.push("[") }
+    assert refusal(deep).starts_with("invalid_toml\n")
+}

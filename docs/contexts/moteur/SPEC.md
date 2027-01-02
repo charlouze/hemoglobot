@@ -15,3 +15,7 @@ Toute commande `hglob` donne avec `--json` une sortie qu'un programme peut lire,
 Une partie avance par ticks de durée fixe. Chaque jeu choisit leur fréquence, 60 par seconde par défaut, et elle ne change pas pendant la partie.
 
 Chaque objet donne son nom, les réglages qui le gouvernent et l'événement qui l'a créé. Chaque événement donne sa cause : un autre événement, une action ou le début de la partie.
+
+## Réglages
+
+Les réglages d'un jeu s'écrivent en TOML, et le jeu les valide. Une valeur refusée, un réglage inconnu ou un réglage manquant donne une erreur qui nomme le réglage et ce qui est attendu.

@@ -1,5 +1,21 @@
 namespace leuko
 
+/// Les valeurs que les tests ci-dessous supposent, distinctes de celles de `reglages.toml` que le créateur change.
+fn valid_settings() -> Vec<str> { ["leuko.vitesse = 5.0", "leuko.cadence = 8", "tir.vitesse = 10.0"] }
+
+fn read(lines: Vec<str>) -> Result<sim.Settings, sim.Failure> {
+    sim.read_settings(LeukoGame {}.settings(), std.text.join(lines, "\n"))
+}
+
+fn begin(seed: u64) -> sim.Playthrough<LeukoState> {
+    let settings = match read(valid_settings()) {
+        .Ok(settings) => settings
+        // Vide : le premier `get` arrête le test.
+        .Err(_) => sim.Settings { values: Map.new() }
+    }
+    sim.start(LeukoGame {}, seed, settings)
+}
+
 fn shots(state: LeukoState) -> Vec<Shot> {
     let out: Vec<Shot> = []
     for i in 0..state.shots.slots.len() {
@@ -16,14 +32,14 @@ fn random_action(mut rng: std.rand.Rng) -> sim.Action {
 }
 
 test "Leuko moves with the action, no faster than its speed" {
-    let p = sim.start(LeukoGame {}, 1)
+    let p = begin(1)
     sim.advance(LeukoGame {}, mut p, sim.Action { x: -2 * sim.ONE, y: 100 * sim.ONE })
     assert p.state.leuko.x == 178 * sim.ONE
     assert p.state.leuko.y == 565 * sim.ONE
 }
 
 test "Leuko fires on its own, and each shot flies up until it leaves the screen" {
-    let p = sim.start(LeukoGame {}, 1)
+    let p = begin(1)
     let still = sim.Action { x: 0, y: 0 }
     for _ in 0..8 { sim.advance(LeukoGame {}, mut p, still) }
     assert shots(p.state).len() == 1
@@ -37,7 +53,7 @@ test "Leuko fires on its own, and each shot flies up until it leaves the screen"
 }
 
 test "a full shot array refuses the new shot, without an event" {
-    let p = sim.start(LeukoGame {}, 1)
+    let p = begin(1)
     p.settings.values.insert("leuko.cadence", 1)
     p.settings.values.insert("tir.vitesse", sim.ONE)
     let still = sim.Action { x: 0, y: 0 }
@@ -47,7 +63,7 @@ test "a full shot array refuses the new shot, without an event" {
 }
 
 test "every object names itself, its settings and the event that created it" {
-    let p = sim.start(LeukoGame {}, 1)
+    let p = begin(1)
     for _ in 0..8 { sim.advance(LeukoGame {}, mut p, sim.Action { x: 0, y: 0 }) }
     let objects = LeukoGame {}.objects(p.state)
     assert objects.len() == 2
@@ -63,8 +79,8 @@ test "every object names itself, its settings and the event that created it" {
 
 test "on many seeds and actions, Leuko stays on screen, no live shot leaves it and the hash repeats" {
     for seed in 0..100 {
-        let p = sim.start(LeukoGame {}, seed)
-        let q = sim.start(LeukoGame {}, seed)
+        let p = begin(seed)
+        let q = begin(seed)
         let first = std.rand.seeded(seed)
         let second = std.rand.seeded(seed)
         for _ in 0..300 {
@@ -76,6 +92,27 @@ test "on many seeds and actions, Leuko stays on screen, no live shot leaves it a
                 assert shot.x >= 0 && shot.x <= WIDTH && shot.y >= 0 && shot.y <= HEIGHT
             }
             assert sim.hash(p) == sim.hash(q)
+        }
+    }
+}
+
+test "every setting of Leuko is refused by its name when its value is invalid" {
+    assert read(valid_settings()).is_ok()
+    let declared = LeukoGame {}.settings()
+    assert declared.len() == valid_settings().len()
+    for setting in declared {
+        for value in ["0", "100000", "\"vite\""] {
+            let lines: Vec<str> = []
+            for line in valid_settings() {
+                lines.push(if line.starts_with("${setting.path} ") { "${setting.path} = $value" } else { line.clone() })
+            }
+            let .Err(refused) = read(lines) else {
+                assert false
+                continue
+            }
+            assert refused.code == "invalid_setting"
+            assert refused.message.starts_with("${setting.path} : valeur refusée, attendu ")
+            assert !refused.message.contains("\n")
         }
     }
 }

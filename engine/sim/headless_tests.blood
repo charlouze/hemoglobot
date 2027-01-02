@@ -1,15 +1,17 @@
 namespace sim
 
-fn run_probe(line: str) -> Reply {
-    let args: Vec<str> = []
+fn run_probe_with(text: str, line: str) -> Reply {
+    let args: Vec<str> = ["--settings", text.clone()]
     for word in line.split(" ") { args.push(word.clone()) }
     headless(Probe {}, args)
 }
 
+fn run_probe(line: str) -> Reply { run_probe_with("sonde.pas = 3", line) }
+
 test "a headless run gives the final state and the hash of the playthrough" {
     let reply = run_probe("--seed 7 --ticks 2 --actions [{\"ticks\":5,\"x\":1,\"y\":0}] --json")
     assert reply.code == 0
-    let p = start(Probe {}, 7)
+    let p = start(Probe {}, 7, probe_settings())
     advance(Probe {}, mut p, Action { x: ONE, y: 0 })
     advance(Probe {}, mut p, Action { x: ONE, y: 0 })
     let h = hex(hash(p))
@@ -37,4 +39,14 @@ test "errors are readable by a program" {
     let plain = run_probe("--ticks 2")
     assert plain.out == "erreur : argument manquant : --seed\n"
     assert plain.code == 1
+}
+
+test "a changed setting changes the run, and a refused one is an error a program can read" {
+    let line = "--seed 7 --ticks 2 --actions [{\"ticks\":2,\"x\":1,\"y\":0}] --json"
+    assert run_probe_with("sonde.pas = 4", line).out != run_probe(line).out
+    assert run_probe_with("sonde.pas = 40", line).out ==
+        "{\"error\":{\"code\":\"invalid_setting\",\"message\":\"sonde.pas : valeur refusée, attendu un entier de 1 à 9\"}}\n"
+    assert run_probe_with("[", line).out.contains("\"code\":\"invalid_toml\"")
+    assert run_probe_with("-- = 1", line).out.contains("\"code\":\"invalid_setting\"")
+    assert headless(Probe {}, ["--seed", "1", "--ticks", "1"]).out == "erreur : argument manquant : --settings\n"
 }

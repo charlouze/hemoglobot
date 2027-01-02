@@ -1,0 +1,109 @@
+/// Les réglages d'un jeu, lus d'un texte TOML.
+namespace sim
+
+/// Une borne décimale comme on l'écrit en TOML, sans `.0` superflu.
+priv fn shown(value: i32) -> str {
+    if value % ONE == 0 { return "${value / ONE}" }
+    "${units(value)}"
+}
+
+priv fn expected(setting: Setting) -> str {
+    match setting.kind {
+        .Int => "un entier de ${setting.min} à ${setting.max}"
+        .Decimal => "un nombre de ${shown(setting.min)} à ${shown(setting.max)}"
+    }
+}
+
+/// La valeur telle que la garde l'état, si le réglage l'accepte : un décimal passe ici en virgule fixe.
+priv fn accept(setting: Setting, value: toml.Value) -> Option<i32> {
+    match setting.kind {
+        .Int => {
+            let toml.Value.Int { v } = value else { return .None }
+            if v < setting.min.to_i64() || v > setting.max.to_i64() { return .None }
+            .Some(v.to_i32())
+        }
+        .Decimal => {
+            let number = match value {
+                toml.Value.Float { v } => v
+                // Borné avant la conversion : un entier énorme n'a pas de flottant exact.
+                toml.Value.Int { v } => std.num.clamp(v, -100000, 100000).to_f64()
+                _ => return .None
+            }
+            // Écrit ainsi, `nan` est refusé.
+            if !(number >= units(setting.min) && number <= units(setting.max)) { return .None }
+            to_fixed(number)
+        }
+    }
+}
+
+priv fn declaration_index(declared: Vec<Setting>, path: str) -> Option<u64> {
+    for i in 0..declared.len() {
+        if declared[i].path == path { return .Some(i) }
+    }
+    .None
+}
+
+priv struct Reading {
+    values: Map<str, i32>
+    refused: Vec<str>
+    problems: Vec<str>
+}
+
+priv fn read_table(declared: Vec<Setting>, prefix: str, entries: Vec<toml.Entry>, mut reading: Reading) {
+    for entry in entries {
+        // Une clé entre guillemets qui contient un point n'est pas un chemin.
+        let key = if entry.key.contains(".") { "\"${entry.key}\"" } else { entry.key.clone() }
+        let path = if prefix.is_empty() { key } else { "$prefix.$key" }
+        if declaration_index(declared, path) is .Some(i) {
+            match accept(declared[i], entry.value) {
+                .Some(value) => reading.values.insert(path.clone(), value)
+                .None => {
+                    reading.refused.push(path.clone())
+                    reading.problems.push("$path : valeur refusée, attendu ${expected(declared[i])}")
+                }
+            }
+            continue
+        }
+        let section = "$path."
+        let holds_settings = declared.any { setting => setting.path.starts_with(section) }
+        if holds_settings && entry.value is toml.Value.Table { entries: inner } {
+            read_table(declared, path, inner, mut reading)
+            continue
+        }
+        let known: Vec<str> = []
+        for setting in declared { known.push(setting.path.clone()) }
+        reading.problems.push("$path : réglage inconnu, attendu l'un de : ${std.text.join(known, ", ")}")
+    }
+}
+
+/// Lit les réglages déclarés par un jeu. Le texte doit les donner tous, et rien d'autre ; un refus
+/// nomme chaque réglage en cause.
+pub fn read_settings(declared: Vec<Setting>, text: str) -> Result<Settings, Failure> {
+    // Certains éditeurs ouvrent le fichier par une marque d'ordre des octets, invisible au créateur.
+    let bom = "\u{FEFF}"
+    let body = if text.starts_with(bom) { text[bom.len()..text.len()].clone() } else { text.clone() }
+    let document = toml.parse(body) catch {
+        toml.Error { line, col, msg, .. } => return .Err(Failure {
+            code: "invalid_toml",
+            message: "TOML mal écrit à la ligne $line, colonne $col : $msg",
+        })
+    }
+    let reading = Reading { values: Map.new(), refused: [], problems: [] }
+    if document is toml.Value.Table { entries } { read_table(declared, "", entries, mut reading) }
+    // Dans l'ordre de la déclaration : le hash ne dépend pas de l'ordre du fichier.
+    let values: Map<str, i32> = Map.new()
+    for setting in declared {
+        match reading.values.lookup(setting.path) {
+            .Some(value) => values.insert(setting.path.clone(), value)
+            .None => {
+                if !reading.refused.contains(setting.path) {
+                    reading.problems.push("${setting.path} : réglage manquant, attendu ${expected(setting)}")
+                }
+            }
+        }
+    }
+    if !reading.problems.is_empty() {
+        return .Err(Failure { code: "invalid_setting", message: std.text.join(reading.problems, "\n") })
+    }
+    .Ok(Settings { values })
+}

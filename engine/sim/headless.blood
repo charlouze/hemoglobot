@@ -14,10 +14,11 @@ priv struct Hold {
     y: f64
 }
 
+/// Pourquoi une commande échoue : `code` est stable, `message` est pour l'humain.
 @derive(std.Json)
-priv struct Failure {
-    code: str
-    message: str
+pub struct Failure {
+    pub code: str
+    pub message: str
 }
 
 @derive(std.Json)
@@ -65,9 +66,9 @@ priv fn hex(value: u64) -> str {
     out
 }
 
-priv fn units(value: i32) -> f64 { value.to_f64() / ONE.to_f64() }
+fn units(value: i32) -> f64 { value.to_f64() / ONE.to_f64() }
 
-priv fn to_fixed(value: f64) -> Option<i32> {
+fn to_fixed(value: f64) -> Option<i32> {
     if value >= -32767.0 && value <= 32767.0 { .Some((value * ONE.to_f64()).to_i64().to_i32()) } else { .None }
 }
 
@@ -75,6 +76,7 @@ priv struct Options {
     seed: u64
     ticks: u64
     holds: Vec<Hold>
+    settings_text: str
     json: bool
 }
 
@@ -82,12 +84,19 @@ priv fn parse(args: Vec<str>, json: bool) -> Result<Options, Reply> {
     let seed: Option<u64> = .None
     let ticks: Option<u64> = .None
     let holds: Vec<Hold> = []
+    let settings_text: Option<str> = .None
     let i: u64 = 0
     loop {
         if i >= args.len() { break }
         let name = args[i].clone()
         if name == "--json" {
             i += 1
+            continue
+        }
+        // Le texte des réglages peut commencer par n'importe quoi, `--` compris.
+        if name == "--settings" && i + 1 < args.len() {
+            settings_text = .Some(args[i + 1].clone())
+            i += 2
             continue
         }
         if name != "--seed" && name != "--ticks" && name != "--actions" {
@@ -111,7 +120,8 @@ priv fn parse(args: Vec<str>, json: bool) -> Result<Options, Reply> {
     }
     let .Some(seed) = seed else { return .Err(error_reply("missing_argument", "argument manquant : --seed", json)) }
     let .Some(ticks) = ticks else { return .Err(error_reply("missing_argument", "argument manquant : --ticks", json)) }
-    .Ok(Options { seed, ticks, holds, json })
+    let .Some(settings_text) = settings_text else { return .Err(error_reply("missing_argument", "argument manquant : --settings", json)) }
+    .Ok(Options { seed, ticks, holds, settings_text, json })
 }
 
 priv fn play<S: std.Json + std.Storable, G: Game<S>>(game: G, options: Options) -> Reply {
@@ -124,7 +134,11 @@ priv fn play<S: std.Json + std.Storable, G: Game<S>>(game: G, options: Options) 
         }
         actions.push(Action { x: x ?? 0, y: y ?? 0 })
     }
-    let playthrough = start(game, options.seed)
+    let settings = match read_settings(game.settings(), options.settings_text) {
+        .Ok(settings) => settings
+        .Err(refused) => return error_reply(refused.code, refused.message, options.json)
+    }
+    let playthrough = start(game, options.seed, settings)
     let hold_index: u64 = 0
     let ticks_held: u64 = 0
     for _ in 0..options.ticks {
@@ -166,7 +180,7 @@ priv fn play<S: std.Json + std.Storable, G: Game<S>>(game: G, options: Options) 
     Reply { code: 0, out }
 }
 
-/// La commande `run` d'un jeu : `--seed N --ticks N [--actions JSON] [--json]`.
+/// La commande `run` d'un jeu : `--seed N --ticks N --settings TOML [--actions JSON] [--json]`.
 pub fn headless<S: std.Json + std.Storable, G: Game<S>>(game: G, args: Vec<str>) -> Reply {
     let json = args.contains("--json")
     match parse(args, json) {
