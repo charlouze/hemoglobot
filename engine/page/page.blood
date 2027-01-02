@@ -73,10 +73,17 @@ function copySettings(bytes) {
 copySettings(settings);
 const out = game.blood_alloc(OUT_SIZE, 16) >>> 0;
 
-let handle = 0n;
-let drawing;
+// Une partie à l'écran : sa poignée, son dernier dessin, où il est peint et ses effets, tenus par la page seule :
+// la simulation ne les connaît pas.
+const playthroughOf = (handle, name) => ({ handle, name, drawing: undefined, view: { scale: 1, left: 0, top: 0 },
+  flashes: new Map(), explosions: [], shakeUntil: 0 });
+// Les parties à l'écran : la partie en cours, ou les versions d'une demande jouées.
+let playthroughs = [playthroughOf(0n)];
+// Celle que la souris ou le doigt mène, et que lisent la pause et la désignation.
+let lead = playthroughs[0];
+// Celle d'où se calcule l'action vers la cible : la partie menée, ou une version encore en jeu quand elle a fini.
+let reference = lead;
 let owed = 0;
-let view = { scale: 1, left: 0, top: 0 };
 // La cible de la souris ou du doigt, en virgule fixe ; `drag` retient d'où part le doigt.
 let target = null;
 let drag = null;
@@ -85,45 +92,41 @@ let paused = false;
 // La désignation, que seule la page de `hglob dev` ajoute à la pause (`DEV_DESIGNATION`). Elle donne `tap(event)`,
 // `draw()`, `refresh()` quand les réglages changent et `resume()` ; `DEV_LOOP` lui donne `changed(objet)`.
 let designation = null;
-// Les effets en cours, tenus par la page seule : la simulation ne les connaît pas.
-const flashes = new Map();
-let explosions = [];
-let shakeUntil = 0;
 // Ce qui se joue à l'écran : la partie seule. La boucle de `hglob dev` met la demande en cours à sa place.
 // `pausable` : la pause a un sens, et son bouton se montre. `restartable` : un geste lance une autre partie.
 // `tap` : un toucher pendant la pause. `afterTicks` : à chaque image, après les ticks.
 const solo = {
-  pausable: () => !drawing.over,
-  restartable: () => drawing.over,
+  pausable: () => !!unfinished(),
+  restartable: () => lead.drawing.over,
   tap: (event) => designation?.tap(event),
   afterTicks() {
-    if (drawing.over && message.hidden) show('Partie terminée', 'Touchez, cliquez ou appuyez sur Espace pour rejouer.');
+    if (lead.drawing.over && message.hidden) show('Partie terminée', 'Touchez, cliquez ou appuyez sur Espace pour rejouer.');
   },
 };
 let mode = solo;
 const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
 
-const call = (op, a = 0, b = 0) => game.hg(op, handle, a, b, settingsAt, settings.length, out, OUT_SIZE);
+const call = (op, a = 0, b = 0, handle = lead.handle) => game.hg(op, handle, a, b, settingsAt, settings.length, out, OUT_SIZE);
 
 // Ce que le module écrit en réponse à `op`.
-function ask(op) {
-  const length = Number(call(op));
+function ask(op, handle) {
+  const length = Number(call(op, 0, 0, handle));
   if (!length) throw new Error('réponse du jeu trop grande');
   return JSON.parse(new TextDecoder().decode(new Uint8Array(game.memory.buffer, out, length)));
 }
 
-function read() {
-  const before = drawing?.shapes ?? [];
-  drawing = ask(DRAW);
+function read(playthrough) {
+  const before = playthrough.drawing?.shapes ?? [];
+  const drawing = playthrough.drawing = ask(DRAW, playthrough.handle);
   const now = performance.now();
   for (const { object_id, kind } of drawing.effects) {
-    if (kind === 'Flash') flashes.set(object_id, now + FLASH);
-    if (kind === 'Shake') shakeUntil = now + SHAKE;
+    if (kind === 'Flash') playthrough.flashes.set(object_id, now + FLASH);
+    if (kind === 'Shake') playthrough.shakeUntil = now + SHAKE;
     if (kind === 'Explosion') {
       // Un objet détruit n'est plus dessiné : il explose là où il était au tick d'avant.
       const named = (shape) => shape.object_id === object_id;
       const shape = drawing.shapes.find(named) ?? before.find(named);
-      if (shape) explosions.push({ ...shape, until: now + EXPLOSION });
+      if (shape) playthrough.explosions.push({ ...shape, until: now + EXPLOSION });
     }
   }
 }
@@ -137,22 +140,22 @@ function pause(on) {
   if (!on) designation?.resume();
 }
 
-// Lit une partie qui prend l'écran.
-function enter() {
+// Donne l'écran à des parties, et les lit.
+function enter(shown) {
+  playthroughs = shown;
+  lead = reference = shown[0];
   owed = 0;
   message.hidden = true;
-  // Les numéros d'objet repartent de zéro : rien de la partie précédente ne doit rester.
-  drawing = undefined;
-  flashes.clear();
-  explosions = [];
-  shakeUntil = 0;
-  read();
+  shown.forEach(read);
+  // Peintes aussitôt : le pointeur qui les a fait naître y cherche déjà sa place.
+  draw(performance.now());
 }
+const unfinished = () => playthroughs.find((playthrough) => !playthrough.drawing.over);
 function start(seed) {
-  handle = call(START, seed);
+  const handle = call(START, seed);
   if (!handle) throw new Error('réglages refusés');
   pause(false);
-  enter();
+  enter([playthroughOf(handle)]);
 }
 const randomSeed = () => Math.floor(Math.random() * 2 ** 31);
 const restart = () => start(randomSeed());
@@ -164,6 +167,9 @@ function action() {
     return [Math.sign(x) * FAR, Math.sign(y) * FAR];
   }
   if (!target) return [0, 0];
+  // Toutes reçoivent la même action : le chemin vers la cible depuis la référence.
+  if (reference.drawing.over) reference = unfinished() ?? reference;
+  const { drawing } = reference;
   const toward = (to, from) => Math.max(-FAR, Math.min(FAR, to - from));
   return [toward(target.x, drawing.player_x), toward(target.y, drawing.player_y)];
 }
@@ -175,21 +181,26 @@ function disc(x, y, radius, color) {
   context.fill();
 }
 
+// Les parties côte à côte, chacune dans sa colonne.
 function draw(now) {
-  const { width, height, color } = drawing.screen;
   const ratio = devicePixelRatio || 1;
   const [w, h] = [canvas.clientWidth, canvas.clientHeight];
   if (canvas.width !== Math.round(w * ratio) || canvas.height !== Math.round(h * ratio)) {
     canvas.width = Math.round(w * ratio);
     canvas.height = Math.round(h * ratio);
   }
-  const scale = Math.min(w / width, h / height);
-  view = { scale, left: (w - width * scale) / 2, top: (h - height * scale) / 2 };
   context.setTransform(ratio, 0, 0, ratio, 0, 0);
   context.clearRect(0, 0, w, h);
+  playthroughs.forEach((playthrough, at) => paint(playthrough, at * w / playthroughs.length, w / playthroughs.length, h, now));
+}
+
+function paint(playthrough, left, w, h, now) {
+  const { width, height, color } = playthrough.drawing.screen;
+  const scale = Math.min(w / width, h / height);
+  const view = playthrough.view = { scale, left: left + (w - width * scale) / 2, top: (h - height * scale) / 2 };
   context.save();
   // La secousse ne déplace que le dessin : le pointeur garde les coordonnées du jeu.
-  const shake = reducedMotion.matches ? 0 : Math.max(0, shakeUntil - now) / SHAKE * SHAKE_SIZE * scale;
+  const shake = reducedMotion.matches ? 0 : Math.max(0, playthrough.shakeUntil - now) / SHAKE * SHAKE_SIZE * scale;
   const jolt = () => (Math.random() * 2 - 1) * shake;
   context.translate(view.left + jolt(), view.top + jolt());
   context.scale(scale, scale);
@@ -198,8 +209,8 @@ function draw(now) {
   context.clip();
   context.fillStyle = color;
   context.fill();
-  for (const { object_id, x, y, radius, color } of drawing.shapes) {
-    if (flashes.get(object_id) > now) {
+  for (const { object_id, x, y, radius, color } of playthrough.drawing.shapes) {
+    if (playthrough.flashes.get(object_id) > now) {
       context.globalAlpha = 0.5;
       disc(x, y, radius * 1.6, '#ffffff');
       context.globalAlpha = 1;
@@ -208,30 +219,40 @@ function draw(now) {
       disc(x, y, radius, color);
     }
   }
-  explosions = explosions.filter((explosion) => explosion.until > now);
-  for (const { x, y, radius, color, until } of explosions) {
+  playthrough.explosions = playthrough.explosions.filter((explosion) => explosion.until > now);
+  for (const { x, y, radius, color, until } of playthrough.explosions) {
     const remaining = (until - now) / EXPLOSION;
     context.globalAlpha = remaining;
     disc(x, y, radius * (3 - 2 * remaining), color);
     disc(x, y, radius * (2 - remaining), '#ffd27a');
     context.globalAlpha = 1;
   }
-  designation?.draw();
+  if (playthroughs.length > 1) {
+    context.fillStyle = 'white';
+    context.font = '24px system-ui, sans-serif';
+    context.textAlign = 'center';
+    context.fillText(playthrough.name, width / 2, 32, width);
+  }
+  if (playthrough === lead) designation?.draw();
   context.restore();
 }
 
-// Le point de l'écran du jeu sous le pointeur.
+// La partie dont le pointeur survole la colonne.
+const under = (event) => playthroughs[Math.max(0, Math.min(playthroughs.length - 1, Math.floor(event.clientX / canvas.clientWidth * playthroughs.length)))];
+// Le point de l'écran du jeu sous le pointeur, dans la colonne de la partie menée.
 const point = (event) => ({
-  x: Math.round((event.clientX - view.left) / view.scale * ONE),
-  y: Math.round((event.clientY - view.top) / view.scale * ONE),
+  x: Math.round((event.clientX - lead.view.left) / lead.view.scale * ONE),
+  y: Math.round((event.clientY - lead.view.top) / lead.view.scale * ONE),
 });
 
 // La souris mène à elle ; le doigt déplace d'autant qu'il glisse, sans cacher ce qu'il dirige.
 function aim(event) {
   if (paused) return;
   if (event.pointerType === 'mouse') {
+    lead = reference = under(event);
     target = point(event);
   } else if (drag?.id === event.pointerId) {
+    reference = lead;
     const at = point(event);
     target = { x: drag.player.x + at.x - drag.finger.x, y: drag.player.y + at.y - drag.finger.y };
   }
@@ -241,7 +262,8 @@ addEventListener('pointerdown', (event) => {
   if (paused) return mode.tap(event);
   // Le premier doigt garde la main.
   if (event.pointerType !== 'mouse' && !drag) {
-    drag = { id: event.pointerId, finger: point(event), player: { x: drawing.player_x, y: drawing.player_y } };
+    lead = under(event);
+    drag = { id: event.pointerId, finger: point(event), player: { x: lead.drawing.player_x, y: lead.drawing.player_y } };
   }
   aim(event);
 });
@@ -283,12 +305,17 @@ if (document.hidden) pause(true);
 
 let last = performance.now();
 requestAnimationFrame(function loop(now) {
-  const tick = 1000 / drawing.ticks_per_second;
+  const tick = 1000 / lead.drawing.ticks_per_second;
   owed = paused ? 0 : Math.min(owed + now - last, MAX_TICKS_PER_FRAME * tick);
   last = now;
-  while (owed >= tick && !drawing.over) {
-    call(STEP, ...action());
-    read();
+  while (owed >= tick && unfinished()) {
+    const [x, y] = action();
+    for (const playthrough of playthroughs) {
+      // Relire une partie finie rejouerait les effets de son dernier tick.
+      if (playthrough.drawing.over) continue;
+      call(STEP, x, y, playthrough.handle);
+      read(playthrough);
+    }
     owed -= tick;
   }
   button.hidden = !mode.pausable();
@@ -362,16 +389,16 @@ function describe(id) {
 designation = {
   tap(event) {
     const at = point(event);
-    const slack = (event.pointerType === 'mouse' ? MOUSE_SLACK : FINGER_SLACK) / view.scale * ONE;
+    const slack = (event.pointerType === 'mouse' ? MOUSE_SLACK : FINGER_SLACK) / lead.view.scale * ONE;
     const gap = (shape) => Math.max(0, Math.hypot(shape.x - at.x, shape.y - at.y) - shape.radius);
     // Sous le pointeur d'abord, le plus petit en tête ; puis les voisins, le plus proche en tête.
     // Un objet encore hors de l'écran ne se voit pas.
-    const { width, height } = drawing.screen;
+    const { width, height } = lead.drawing.screen;
     const seen = (shape) => shape.x + shape.radius > 0 && shape.x - shape.radius < width * ONE
       && shape.y + shape.radius > 0 && shape.y - shape.radius < height * ONE;
-    const near = drawing.shapes.filter((shape) => seen(shape) && gap(shape) <= slack).sort((a, b) => gap(a) - gap(b) || a.radius - b.radius);
+    const near = lead.drawing.shapes.filter((shape) => seen(shape) && gap(shape) <= slack).sort((a, b) => gap(a) - gap(b) || a.radius - b.radius);
     // Toucher encore au même endroit passe au suivant : un objet entièrement recouvert se désigne aussi.
-    const again = tapped && Math.hypot(at.x - tapped.x, at.y - tapped.y) <= SAME_SPOT / view.scale * ONE;
+    const again = tapped && Math.hypot(at.x - tapped.x, at.y - tapped.y) <= SAME_SPOT / lead.view.scale * ONE;
     const next = again ? near.findIndex((shape) => shape.object_id === designated?.object_id) + 1 : 0;
     const shape = near[next % near.length];
     tapped = at;
@@ -383,18 +410,18 @@ designation = {
     }
     describe(shape.object_id);
     // Le panneau se tient dans la moitié que l'objet laisse libre.
-    const low = shape.y / ONE > drawing.screen.height / 2;
+    const low = shape.y / ONE > lead.drawing.screen.height / 2;
     panel.style.top = low ? '4em' : 'auto';
     // En bas, au-dessus de la demande à écrire.
     panel.style.bottom = low ? 'auto' : '6em';
   },
   draw() {
-    const shape = designated && drawing.shapes.find((each) => each.object_id === designated.object_id);
+    const shape = designated && lead.drawing.shapes.find((each) => each.object_id === designated.object_id);
     if (!shape) return;
     context.strokeStyle = 'white';
-    context.lineWidth = 2 / view.scale;
+    context.lineWidth = 2 / lead.view.scale;
     context.beginPath();
-    context.arc(shape.x / ONE, shape.y / ONE, shape.radius / ONE + 5 / view.scale, 0, 2 * Math.PI);
+    context.arc(shape.x / ONE, shape.y / ONE, shape.radius / ONE + 5 / lead.view.scale, 0, 2 * Math.PI);
     context.stroke();
   },
   // Les réglages ont changé pendant la pause.
@@ -463,6 +490,7 @@ designation.changed = (found) => {
 
 // Ce que le module écrit en réponse à `op`, même plus long que `out`.
 function whole(op, a = 0) {
+  const { handle } = lead;
   const length = Number(call(op, a));
   const size = Math.max(length, OUT_SIZE);
   const at = length > OUT_SIZE ? game.blood_alloc(size, 16) >>> 0 : out;
@@ -483,7 +511,7 @@ box.addEventListener('submit', async (event) => {
   // Composé en texte : la page ne relit pas ce que le module a écrit.
   const body = '{"phrase":' + JSON.stringify(phrase) + ',"object":' + JSON.stringify(object)
     + ',"history":' + whole(HISTORY, object.object_id) + ',"replay":' + whole(REPLAY) + '}';
-  const mine = request = mode = { live: handle, settings, playing: false,
+  const mine = request = mode = { live: lead.handle, settings, playing: false,
     pausable: () => mine.playing, restartable: () => false, tap() {}, afterTicks() {} };
   designation.resume();
   status.textContent = 'Envoi de la demande…';
@@ -512,7 +540,7 @@ async function follow(mine) {
       const standing = await response.json();
       if (request !== mine) return;
       if (!response.ok) throw new Error(standing.error.message);
-      if (standing.state === 'Closed') return finish(false);
+      if (standing.state === 'Closed') return finish();
       if (standing.versions.length) return offer(mine, standing.versions);
       status.textContent = standing.state === 'Delivered' ? 'Un agent a reçu la demande.'
         : standing.listening ? 'Un agent écoute : la demande va lui parvenir.'
@@ -524,81 +552,114 @@ async function follow(mine) {
   }
 }
 
-function offer(mine, versions) {
-  mine.moment = game.hg(MOMENT, mine.live, 0, 0, settingsAt, settings.length, out, OUT_SIZE);
-  mine.versions = versions;
-  mine.tabs = versions.map(({ name }, index) => control(name, () => play(mine, index, true)));
-  mine.afterTicks = () => {
-    if (drawing.over) mine.restart ??= setTimeout(() => { if (request === mine) play(mine, mine.index, !paused); }, RESTART_DELAY);
-  };
-  status.textContent = '';
-  lay(...mine.tabs, control('Rejouer', () => play(mine, mine.index, true)), control('Garder', () => keep(mine)), abandonButton, status);
-  // La première attend qu'on la lance.
-  play(mine, 0, false);
+// Sur téléphone, une seule version d'abord : à côté d'une autre, on n'y voit rien.
+const phone = matchMedia('(pointer: coarse) and (max-width: 599px), (pointer: coarse) and (max-height: 599px)');
+// Les versions à l'écran : la partie en cours, seule avant elles, n'a pas de numéro de version.
+const shownVersions = () => playthroughs.filter((playthrough) => playthrough.index !== undefined);
+// La partie d'une version, depuis le moment.
+function version(mine, index) {
+  const { name, settings: text } = mine.versions[index];
+  copySettings(new TextEncoder().encode(text));
+  return { ...playthroughOf(call(VERSION, 0, 0, mine.moment), name), index };
+}
+// Chaque version finie repart après un délai.
+function restartEndedVersions(mine) {
+  for (const playthrough of playthroughs) {
+    if (playthrough.drawing.over) playthrough.restart ??= setTimeout(() => { if (request === mine) restartVersion(mine, playthrough); }, RESTART_DELAY);
+  }
+}
+// Une version finie repart du moment, sans arrêter les autres ni reprendre une pause.
+function restartVersion(mine, ended) {
+  const at = playthroughs.indexOf(ended);
+  drop(ended.handle);
+  playthroughs[at] = version(mine, ended.index);
+  read(playthroughs[at]);
+  if (lead === ended) lead = playthroughs[at];
+  if (reference === ended) reference = playthroughs[at];
 }
 
-// Joue la version `index` depuis le moment.
-function play(mine, index, running) {
-  clearTimeout(mine.restart);
-  mine.restart = undefined;
+function offer(mine, versions) {
+  mine.moment = call(MOMENT, 0, 0, mine.live);
+  mine.versions = versions;
+  mine.afterTicks = () => restartEndedVersions(mine);
+  // La première attend qu'on la lance.
+  play(mine, phone.matches ? 0 : null, false);
+}
+
+// Joue depuis le moment la version `only`, ou toutes à la fois si `only` est `null`.
+function play(mine, only, running) {
   if (mine.keeping) return;
-  copySettings(new TextEncoder().encode(mine.versions[index].settings));
-  drop(mine.handle);
-  mine.handle = handle = game.hg(VERSION, mine.moment, 0, 0, settingsAt, settings.length, out, OUT_SIZE);
-  mine.index = index;
-  mine.tabs.forEach((tab, at) => {
-    tab.setAttribute('aria-pressed', at === index);
-    tab.style.background = at === index ? '#555' : '';
-  });
+  for (const playthrough of shownVersions()) {
+    clearTimeout(playthrough.restart);
+    drop(playthrough.handle);
+  }
+  const shown = (only === null ? mine.versions.map((_, index) => index) : [only]).map((index) => version(mine, index));
   mine.playing = true;
   status.textContent = '';
   // Une page cachée attend son retour.
   pause(!running || document.hidden);
-  enter();
+  enter(shown);
+  const tab = (label, which) => {
+    const made = control(label, () => play(mine, which, true));
+    made.setAttribute('aria-pressed', which === only);
+    if (which === only) made.style.background = '#555';
+    return made;
+  };
+  const keeps = only === null
+    ? mine.versions.map(({ name }, index) => control('Garder ' + name, () => keep(mine, index)))
+    : [control('Garder', () => keep(mine, only))];
+  lay(tab('Toutes', null), ...mine.versions.map(({ name }, index) => tab(name, index)),
+    control('Rejouer', () => play(mine, only, true)), ...keeps, abandonButton, status);
 }
 
-async function keep(mine) {
+async function keep(mine, index) {
   if (mine.keeping) return;
   mine.keeping = true;
   // Le fichier s'écrit peut-être déjà : abandonner attend la réponse.
   abandonButton.disabled = true;
-  clearTimeout(mine.restart);
+  shownVersions().forEach((playthrough) => clearTimeout(playthrough.restart));
   pause(true);
   try {
-    const response = await post(of(mine.id, '/choix'), String(mine.index));
+    const response = await post(of(mine.id, '/choix'), String(index));
     const news = await response.json();
     if (request !== mine) return;
     if (!response.ok) throw new Error(news.error.message);
     // Le fichier porte maintenant la version : ses réglages arrivent avec la réponse.
     window.news = news;
-    finish(true);
+    finish(playthroughs.find((playthrough) => playthrough.index === index));
   } catch (failure) {
     if (request !== mine) return;
     mine.keeping = abandonButton.disabled = false;
-    mine.restart = undefined;
+    shownVersions().forEach((playthrough) => { playthrough.restart = undefined; });
     status.textContent = 'Version non gardée : ' + failure.message;
   }
 }
 
-// La partie reprend : avec la version gardée, ou là où elle s'était arrêtée, avec les mêmes réglages.
+// La partie reprend : avec la version gardée `kept`, ou là où elle s'était arrêtée, avec les mêmes réglages.
 function finish(kept) {
   const mine = request;
   request = null;
   mode = solo;
-  clearTimeout(mine.restart);
   box.hidden = true;
   field.value = '';
   abandonButton.disabled = false;
   drop(mine.moment, DROP_MOMENT);
+  const shown = shownVersions();
+  for (const playthrough of shown) {
+    clearTimeout(playthrough.restart);
+    if (playthrough !== kept) drop(playthrough.handle);
+  }
   if (kept) {
     drop(mine.live);
+    // Gardée, elle n'est plus une version : la demande suivante ne doit pas la libérer.
+    delete kept.index;
+    playthroughs = [lead = reference = kept];
     pause(false);
   } else {
-    drop(mine.handle);
-    handle = mine.live;
     copySettings(mine.settings);
     pause(false);
-    enter();
+    // Abandonnée avant les versions, la partie est restée à l'écran.
+    if (shown.length) enter([playthroughOf(mine.live)]);
   }
   // Ce que le fichier a changé pendant la demande s'applique maintenant.
   if (window.news) window.applySettings(window.news.settings_text);
@@ -607,7 +668,7 @@ function finish(kept) {
 
 function abandon() {
   if (request.id) forget(request.id);
-  finish(false);
+  finish();
 }
 // Un onglet fermé ne laisse pas sa demande à un agent.
 addEventListener('pagehide', (event) => { if (!event.persisted && request?.id) navigator.sendBeacon(of(request.id, '/abandon')); });

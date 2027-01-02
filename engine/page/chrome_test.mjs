@@ -19,14 +19,18 @@ const PROBE = `
 const real = WebAssembly.instantiate;
 WebAssembly.instantiate = async (...args) => {
   const game = (await real(...args)).instance.exports;
-  const probe = window.probe = { starts: 0, frames: 0 };
+  // versions : les poignées des parties de versions encore là ; drawings et lastActions : le dernier dessin et la dernière action par poignée.
+  const probe = window.probe = { starts: 0, frames: 0, versions: new Set(), drawings: new Map(), lastActions: new Map() };
   const hg = (op, h, a, b, data, length, out, size) => {
     const result = game.hg(op, h, a, b, data, length, out, size);
     if (op === 0) Object.assign(probe, { starts: probe.starts + 1, seed: a, handle: result, actions: [], hashes: [] });
     // La partie qui avance est celle que sondent hash et replay.
     if (op === 1) { probe.handle = h; probe.actions.push([a, b]); }
     if (op === 1 && location.search.includes('hashes')) probe.hashes.push(probe.hash());
-    if (op === 2) probe.drawing = JSON.parse(new TextDecoder().decode(new Uint8Array(game.memory.buffer, out, Number(result))));
+    if (op === 2) probe.drawings.set(h, probe.drawing = JSON.parse(new TextDecoder().decode(new Uint8Array(game.memory.buffer, out, Number(result)))));
+    if (op === 1) probe.lastActions.set(h, a + ' ' + b);
+    if (op === 10) probe.versions.add(result);
+    if (op === 11) probe.versions.delete(h);
     return result;
   };
   probe.hash = () => BigInt.asUintN(64, game.hg(3, probe.handle, 0, 0, 0, 0, 0, 0)).toString(16).padStart(16, '0');
@@ -42,9 +46,10 @@ WebAssembly.instantiate = async (...args) => {
   return { instance: { exports } };
 };
 // Ce que la page peint et où elle place l'écran du jeu, pour voir les effets.
-window.painted = { fills: new Set(), places: new Set() };
-const { fill, translate } = CanvasRenderingContext2D.prototype;
+window.painted = { fills: new Set(), places: new Set(), texts: new Set() };
+const { fill, fillText, translate } = CanvasRenderingContext2D.prototype;
 CanvasRenderingContext2D.prototype.fill = function (...args) { painted.fills.add(this.fillStyle); return fill.apply(this, args); };
+CanvasRenderingContext2D.prototype.fillText = function (text, ...args) { painted.texts.add(text); return fillText.call(this, text, ...args); };
 CanvasRenderingContext2D.prototype.translate = function (x, y) { painted.places.add(x + ' ' + y); return translate.call(this, x, y); };
 // Une machine lente : une image toutes les 200 ms.
 if (location.search.includes('slow')) {
@@ -740,5 +745,109 @@ test('the whole loop: a request, versions played from the same moment, then one 
   assert.equal(await readFile(file, 'utf8'), kept);
   await server.stop();
   assert.equal((await agent(copy, 'loop-config', 'wait').done).out.error.code, 'dev_not_running');
+  assert.deepEqual(errors, []);
+});
+
+// Les versions à l'écran : leur tick, la position de Leuko et l'action reçue.
+const versionsShown = () => evaluate(`[...probe.versions].map((h) => {
+  const { tick, player_x, player_y } = probe.drawings.get(h);
+  return { tick, x: player_x / 65536, y: player_y / 65536, action: probe.lastActions.get(h) };
+})`);
+
+test('the versions play all at once with the same actions, or one alone, and either way one can be kept', async () => {
+  const original = (await readFile(join(ROOT, GAME, 'reglages.toml'), 'utf8')).replace(/^vie = 3 +#.*$/m, 'vie = 100');
+  const copy = await copyWith('together', original);
+  const file = join(copy, GAME, 'reglages.toml');
+  await mkdir(join(dir, 'together-config', 'hglob'), { recursive: true });
+  await writeFile(join(dir, 'together-config', 'hglob', 'config.toml'), `port = ${await freePort()}\n`);
+  const server = await dev(copy, 'together-config');
+  // Un écran d'ordinateur : après les tests au doigt, la fenêtre sans tête compterait pour un téléphone.
+  await send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
+  await send('Page.navigate', { url: `${server.links[0]}?seed=1` });
+  await until('window.probe?.drawing?.tick > 200');
+
+  const answered = async (versions, before = async () => {}) => {
+    await say('à comparer');
+    await before();
+    const { out } = await agent(copy, 'together-config', 'wait').done;
+    assert.equal((await agent(copy, 'together-config', 'send', String(out.id), JSON.stringify(versions)).done).code, 0);
+    await until(`[...document.querySelectorAll("form button")].some((b) => b.textContent === ${JSON.stringify(versions[0].name)})`);
+    await sleep(200);
+  };
+  await answered([
+    { name: 'Frêle', settings: { 'leuko.vitesse': 9, 'leuko.vie': 1 } },
+    { name: 'Posé', settings: { 'leuko.vitesse': 2.5 } },
+  ]);
+  const start = await versionsShown();
+  assert.equal(start.length, 2, 'toutes à la fois sur ordinateur');
+  assert.equal(start[0].tick, start[1].tick);
+  assert.deepEqual(await evaluate('[...painted.texts]'), ['Frêle', 'Posé'], 'chacune avec son nom');
+
+  await click(await pauseButton());
+  await key('keyDown', 'ArrowLeft', 37);
+  await sleep(300);
+  let [frail, calm] = await versionsShown();
+  assert.equal(frail.action, calm.action, 'la même action');
+  assert.ok(frail.x < calm.x - 20, `chacune à sa vitesse : ${frail.x}, ${calm.x}`);
+  await key('keyUp', 'ArrowLeft', 37);
+
+  // La version qui finit repart du moment, l'autre continue.
+  await until(`[...probe.versions].some((h) => probe.drawings.get(h).over)`, 30000);
+  const ended = (await versionsShown())[1].tick;
+  await until(`(() => { const [a, b] = [...probe.versions].map((h) => probe.drawings.get(h)); return a.tick !== b.tick && [a, b].some((d) => d.tick < ${start[0].tick + 30}); })()`);
+  assert.ok((await versionsShown()).some((version) => version.tick > ended), 'l’autre ne s’arrête pas');
+
+  // Une seule en grand, puis toutes : chaque fois depuis le moment.
+  await sleep(500);
+  await pressBox('Posé');
+  await until(`probe.versions.size === 1 && probe.drawing.tick < ${start[0].tick + 30}`);
+  await until(`probe.drawing.tick > ${start[0].tick + 30}`);
+  await pressBox('Toutes');
+  await until(`probe.versions.size === 2 && [...probe.versions].every((h) => probe.drawings.get(h).tick < ${start[0].tick + 30})`);
+
+  // Finie pendant que la page est cachée, une version repart en pause.
+  await pressBox('Frêle');
+  await until('probe.versions.size === 1 && probe.drawing.over', 30000);
+  const { targetId } = await send('Target.createTarget', { url: 'about:blank' });
+  await until('document.hidden');
+  await sleep(1500);
+  await send('Target.closeTarget', { targetId });
+  await send('Page.bringToFront');
+  await until('!document.hidden');
+  await sleep(500);
+  assert.equal(await paused(), true);
+  await pressBox('Toutes');
+
+  // La souris mène dans la colonne qu'elle survole : le même point du jeu, quelle que soit la colonne.
+  const column = (index) => evaluate(`(() => {
+    const c = document.querySelector("canvas").getBoundingClientRect(), w = c.width / 2, s = Math.min(w / 360, c.height / 640);
+    return { x: ${index} * w + (w - 360 * s) / 2 + 100 * s, y: (c.height - 640 * s) / 2 + 500 * s };
+  })()`);
+  await mouse('mouseMoved', await column(1));
+  await until(`[...probe.versions].some((h) => Math.abs(probe.drawings.get(h).player_x / 65536 - 100) < 2)`);
+
+  // Garder depuis les deux à la fois : la partie continue du point où cette version a été jouée.
+  await pressBox('Garder Posé');
+  await until(`!${box()}.offsetHeight && probe.versions.size === 1`);
+  const kept = await evaluate('probe.drawing.tick');
+  await until(`probe.drawing.tick > ${kept + 5}`);
+  assert.equal(await readFile(file, 'utf8'), original.replace(/^vitesse = 5\.0 /m, 'vitesse = 2.5 '));
+  assert.equal(await evaluate('probe.replay().includes("vitesse = 2.5")'), true);
+
+  // Sur téléphone, une seule d'abord.
+  await answered([{ name: 'Un', settings: { 'leuko.vitesse': 4 } }, { name: 'Deux', settings: { 'leuko.vitesse': 6 } }], async () => {
+    await send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 3, mobile: true });
+    await send('Emulation.setTouchEmulationEnabled', { enabled: true });
+    // La version gardée est devenue la partie en cours.
+    await evaluate('probe.versions.clear()');
+  });
+  assert.equal((await versionsShown()).length, 1);
+  await pressBox('Toutes');
+  await until('probe.versions.size === 2');
+  await pressBox('Abandonner');
+  await until(`!${box()}.offsetHeight && probe.versions.size === 0`);
+  await send('Emulation.setTouchEmulationEnabled', { enabled: false });
+  await send('Emulation.clearDeviceMetricsOverride');
+  await server.stop();
   assert.deepEqual(errors, []);
 });

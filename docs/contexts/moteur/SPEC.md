@@ -54,4 +54,8 @@ La page dit si aucun agent n'est à l'écoute, ou si un agent a reçu la demande
 
 Toutes les versions d'une demande partent du même moment : l'état de la partie 2,5 secondes avant la pause, ou son début si elle est plus courte.
 
+L'humain joue les versions toutes à la fois, avec les mêmes actions, ou une par une en grand, et passe d'une façon à l'autre quand il veut. Il commence par toutes à la fois, sauf sur téléphone, où il commence par une seule.
+
+Une version repart du moment quand l'humain le demande, quand il passe à une autre façon de jouer et quand sa partie se termine.
+
 Quand l'humain garde une version, la partie continue depuis le point où il l'a jouée, et les réglages de cette version sont écrits dans ceux du jeu, dont les commentaires restent.
