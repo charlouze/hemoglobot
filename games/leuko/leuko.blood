@@ -5,7 +5,10 @@ pub const WIDTH: i32 = 360 * sim.ONE
 pub const HEIGHT: i32 = 640 * sim.ONE
 /// Demi-largeur de Leuko : il reste entier à l'écran.
 pub const RADIUS: i32 = 16 * sim.ONE
-pub const SHOT_CAPACITY: u64 = 64
+pub const LEUKO_SHOT_CAPACITY: u64 = 64
+pub const MICROBE_RADIUS: i32 = 14 * sim.ONE
+pub const MICROBE_CAPACITY: u64 = 32
+pub const MICROBE_SHOT_CAPACITY: u64 = 128
 
 @derive(Copy)
 pub struct LeukoGame {}
@@ -15,20 +18,41 @@ pub struct Leuko {
     pub x: i32
     pub y: i32
     pub ticks_since_shot: i32
+    /// Les coups reçus : les points de vie restants se déduisent des réglages.
+    pub hits: i32
     pub created_by: sim.Event
 }
 
 @derive(std.Json)
+pub struct Microbe {
+    pub x: i32
+    pub y: i32
+    pub hits: i32
+    /// L'événement du dernier coup reçu, cause de sa destruction.
+    pub last_hit: u64
+    pub ticks_since_shot: i32
+    /// Vrai tant qu'il touche Leuko : un contact ne coûte qu'un point de vie.
+    pub touching: bool
+    pub created_by: sim.Event
+}
+
+/// Un tir de Leuko ou d'un microbe. Sa direction est un vecteur de longueur un ; sa vitesse se lit dans les réglages.
+@derive(std.Json)
 pub struct Shot {
     pub x: i32
     pub y: i32
+    pub dx: i32
+    pub dy: i32
     pub created_by: sim.Event
 }
 
 @derive(std.Json)
 pub struct LeukoState {
     pub leuko: Leuko
-    pub shots: sim.Pool<Shot>
+    pub leuko_shots: sim.Pool<Shot>
+    pub microbes: sim.Pool<Microbe>
+    pub microbe_shots: sim.Pool<Shot>
+    pub ticks_since_arrival: i32
 }
 
 /// Un déplacement borné par la vitesse, dans l'écran.
@@ -36,37 +60,194 @@ priv fn move_within(from: i32, by: i32, speed: i32, end: i32) -> i32 {
     std.num.clamp(from + std.num.clamp(by, -speed, speed), RADIUS, end - RADIUS)
 }
 
+/// Vrai si le carré de demi-côté `reach` est traversé pendant le tick, d'après l'écart entre deux objets
+/// au début et à la fin de celui-ci : rien de rapide ne saute par-dessus sa cible.
+priv fn crosses(before_x: i32, before_y: i32, after_x: i32, after_y: i32, reach: i32) -> bool {
+    let span = std.num.max((after_x - before_x).abs(), (after_y - before_y).abs())
+    // shortcut: l'écart est relevé en des points distants de `reach` au plus, un coin effleuré peut échapper.
+    let steps = span / reach + 1
+    for i in 0..=steps {
+        let x = before_x + (after_x - before_x) / steps * i
+        let y = before_y + (after_y - before_y) / steps * i
+        if x.abs() <= reach && y.abs() <= reach { return true }
+    }
+    false
+}
+
+/// Le vecteur de longueur un qui va d'un point à un autre ; vers le bas quand ils se confondent.
+priv fn toward(from_x: i32, from_y: i32, to_x: i32, to_y: i32) -> (i32, i32) {
+    let x = (to_x - from_x).to_i64()
+    let y = (to_y - from_y).to_i64()
+    let length = (x * x + y * y).to_u64().isqrt().to_i64()
+    if length == 0 { return (0, sim.ONE) }
+    ((x * sim.ONE.to_i64() / length).to_i32(), (y * sim.ONE.to_i64() / length).to_i32())
+}
+
+priv fn scaled(direction: i32, speed: i32) -> i32 { (direction.to_i64() * speed.to_i64() / sim.ONE.to_i64()).to_i32() }
+
+/// Le tir un tick plus loin.
+priv fn moved(shot: Shot, speed: i32) -> Shot {
+    let next = shot.clone()
+    next.x += scaled(shot.dx, speed)
+    next.y += scaled(shot.dy, speed)
+    next
+}
+
+priv fn off_screen(x: i32, y: i32) -> bool { x < 0 || x > WIDTH || y < 0 || y > HEIGHT }
+
+/// Les tirs de Leuko avancent, et chacun s'arrête au premier microbe qu'il traverse.
+priv fn fly_leuko_shots(mut state: LeukoState, settings: sim.Settings, mut events: sim.Events) {
+    let speed = settings.get("tir.vitesse")
+    let microbe_speed = settings.get("microbe.vitesse")
+    let life = settings.get("microbe.vie")
+    for i in 0..state.leuko_shots.slots.len() {
+        let .Some(shot) = state.leuko_shots.slots[i].clone() else { continue }
+        let next = moved(shot, speed)
+        // Le tir monte : le premier microbe sur son chemin est le plus bas. Un microbe mort ne l'arrête pas.
+        let target: Option<u64> = .None
+        let lowest: i32 = 0
+        for j in 0..state.microbes.slots.len() {
+            let .Some(microbe) = state.microbes.slots[j].clone() else { continue }
+            if microbe.hits >= life || (target.is_some() && microbe.y <= lowest) { continue }
+            if !crosses(shot.x - microbe.x, shot.y - (microbe.y - microbe_speed), next.x - microbe.x, next.y - microbe.y, MICROBE_RADIUS) { continue }
+            target = .Some(j)
+            lowest = microbe.y
+        }
+        if target is .Some(j) {
+            let .Some(microbe) = state.microbes.slots[j].clone() else { continue }
+            let hit_event = events.emit("coup", .Event { id: shot.created_by.id })
+            microbe.hits += 1
+            microbe.last_hit = hit_event.id
+            state.microbes.slots[j] = .Some(move microbe)
+        }
+        state.leuko_shots.slots[i] = if target.is_some() || off_screen(next.x, next.y) { .None } else { .Some(move next) }
+    }
+}
+
+/// Les microbes détruits ou sortis par le bas quittent la partie ; ceux qui touchent Leuko lui coûtent un point de vie.
+priv fn settle_microbes(mut state: LeukoState, from_x: i32, from_y: i32, settings: sim.Settings, mut events: sim.Events) {
+    let life = settings.get("microbe.vie")
+    let speed = settings.get("microbe.vitesse")
+    for i in 0..state.microbes.slots.len() {
+        let .Some(microbe) = state.microbes.slots[i].clone() else { continue }
+        // `hits > 0` va de soi : `microbe.vie` vaut au moins 1.
+        if microbe.hits >= life {
+            let _ = events.emit("destruction", .Event { id: microbe.last_hit })
+            state.microbes.slots[i] = .None
+            continue
+        }
+        let touching = crosses(
+            from_x - microbe.x,
+            from_y - (microbe.y - speed),
+            state.leuko.x - microbe.x,
+            state.leuko.y - microbe.y,
+            RADIUS + MICROBE_RADIUS,
+        )
+        if touching && !microbe.touching {
+            let _ = events.emit("coup", .Event { id: microbe.created_by.id })
+            state.leuko.hits += 1
+        }
+        microbe.touching = touching
+        state.microbes.slots[i] = if microbe.y - MICROBE_RADIUS > HEIGHT { .None } else { .Some(move microbe) }
+    }
+}
+
+priv fn fly_microbe_shots(mut state: LeukoState, from_x: i32, from_y: i32, settings: sim.Settings, mut events: sim.Events) {
+    let speed = settings.get("tir_microbe.vitesse")
+    for i in 0..state.microbe_shots.slots.len() {
+        let .Some(shot) = state.microbe_shots.slots[i].clone() else { continue }
+        let next = moved(shot, speed)
+        let hit = crosses(shot.x - from_x, shot.y - from_y, next.x - state.leuko.x, next.y - state.leuko.y, RADIUS)
+        if hit {
+            let _ = events.emit("coup", .Event { id: shot.created_by.id })
+            state.leuko.hits += 1
+        }
+        state.microbe_shots.slots[i] = if hit || off_screen(next.x, next.y) { .None } else { .Some(move next) }
+    }
+}
+
+/// Chaque microbe visible tire sur Leuko à sa cadence.
+priv fn fire_microbes(mut state: LeukoState, settings: sim.Settings, mut events: sim.Events) {
+    let cadence = settings.get("microbe.cadence")
+    for i in 0..state.microbes.slots.len() {
+        let .Some(microbe) = state.microbes.slots[i].clone() else { continue }
+        microbe.ticks_since_shot += 1
+        let ready = microbe.ticks_since_shot >= cadence
+        if ready { microbe.ticks_since_shot = 0 }
+        state.microbes.slots[i] = .Some(microbe.clone())
+        let y = microbe.y + MICROBE_RADIUS
+        if !ready || off_screen(microbe.x, y) || state.microbe_shots.is_full() { continue }
+        let (dx, dy) = toward(microbe.x, y, state.leuko.x, state.leuko.y)
+        let created_by = events.emit("tir", .Event { id: microbe.created_by.id })
+        let _ = state.microbe_shots.insert(Shot { x: microbe.x, y, dx, dy, created_by })
+    }
+}
+
+/// Un microbe arrive juste au-dessus de l'écran, à une abscisse tirée au hasard.
+priv fn arrive(mut state: LeukoState, settings: sim.Settings, mut random: sim.Random, mut events: sim.Events) {
+    state.ticks_since_arrival += 1
+    if state.ticks_since_arrival < settings.get("microbe.intervalle") { return }
+    state.ticks_since_arrival = 0
+    if state.microbes.is_full() { return }
+    let x = MICROBE_RADIUS + random.below((WIDTH - 2 * MICROBE_RADIUS + 1).to_u64()).to_i32()
+    let created_by = events.emit("arrivée", .Start)
+    let _ = state.microbes.insert(Microbe { x, y: -MICROBE_RADIUS, hits: 0, last_hit: 0, ticks_since_shot: 0, touching: false, created_by })
+}
+
 impl sim.Game<LeukoState> for LeukoGame {
     fn settings(game: LeukoGame) -> Vec<sim.Setting> {
         [
             sim.Setting { path: "leuko.vitesse", kind: .Decimal, min: sim.ONE / 2, max: 20 * sim.ONE }
             sim.Setting { path: "leuko.cadence", kind: .Int, min: 1, max: 600 }
+            sim.Setting { path: "leuko.vie", kind: .Int, min: 1, max: 100 }
             sim.Setting { path: "tir.vitesse", kind: .Decimal, min: sim.ONE, max: 40 * sim.ONE }
+            sim.Setting { path: "microbe.vitesse", kind: .Decimal, min: sim.ONE / 2, max: 20 * sim.ONE }
+            sim.Setting { path: "microbe.vie", kind: .Int, min: 1, max: 100 }
+            sim.Setting { path: "microbe.intervalle", kind: .Int, min: 1, max: 3600 }
+            sim.Setting { path: "microbe.cadence", kind: .Int, min: 1, max: 600 }
+            sim.Setting { path: "tir_microbe.vitesse", kind: .Decimal, min: sim.ONE, max: 40 * sim.ONE }
         ]
     }
 
-    fn start(game: LeukoGame, settings: sim.Settings, mut events: sim.Events) -> LeukoState {
+    fn start(game: LeukoGame, settings: sim.Settings, mut random: sim.Random, mut events: sim.Events) -> LeukoState {
         let created_by = events.emit("arrivée", .Start)
-        let leuko = Leuko { x: 180 * sim.ONE, y: 560 * sim.ONE, ticks_since_shot: 0, created_by }
-        LeukoState { leuko, shots: sim.Pool.new(SHOT_CAPACITY) }
+        let leuko = Leuko { x: 180 * sim.ONE, y: 560 * sim.ONE, ticks_since_shot: 0, hits: 0, created_by }
+        LeukoState {
+            leuko,
+            leuko_shots: sim.Pool.new(LEUKO_SHOT_CAPACITY),
+            microbes: sim.Pool.new(MICROBE_CAPACITY),
+            microbe_shots: sim.Pool.new(MICROBE_SHOT_CAPACITY),
+            ticks_since_arrival: 0,
+        }
     }
 
-    fn step(game: LeukoGame, mut state: LeukoState, action: sim.Action, settings: sim.Settings, mut events: sim.Events) {
-        let shot_speed = settings.get("tir.vitesse")
-        for i in 0..state.shots.slots.len() {
-            let .Some(shot) = state.shots.slots[i] else { continue }
-            let y = shot.y - shot_speed
-            state.shots.slots[i] = if y < 0 { .None } else { .Some(Shot { x: shot.x, y, created_by: shot.created_by.clone() }) }
-        }
+    fn step(game: LeukoGame, mut state: LeukoState, action: sim.Action, settings: sim.Settings, mut random: sim.Random, mut events: sim.Events) {
+        let from_x = state.leuko.x
+        let from_y = state.leuko.y
         let speed = settings.get("leuko.vitesse")
-        state.leuko.x = move_within(state.leuko.x, action.x, speed, WIDTH)
-        state.leuko.y = move_within(state.leuko.y, action.y, speed, HEIGHT)
+        state.leuko.x = move_within(from_x, action.x, speed, WIDTH)
+        state.leuko.y = move_within(from_y, action.y, speed, HEIGHT)
+        let microbe_speed = settings.get("microbe.vitesse")
+        for i in 0..state.microbes.slots.len() {
+            let .Some(microbe) = state.microbes.slots[i].clone() else { continue }
+            microbe.y += microbe_speed
+            state.microbes.slots[i] = .Some(move microbe)
+        }
+        fly_leuko_shots(mut state, settings, mut events)
+        settle_microbes(mut state, from_x, from_y, settings, mut events)
+        fly_microbe_shots(mut state, from_x, from_y, settings, mut events)
+        fire_microbes(mut state, settings, mut events)
+        arrive(mut state, settings, mut random, mut events)
         state.leuko.ticks_since_shot += 1
         if state.leuko.ticks_since_shot < settings.get("leuko.cadence") { return }
         state.leuko.ticks_since_shot = 0
-        if state.shots.is_full() { return }
+        if state.leuko_shots.is_full() { return }
         let created_by = events.emit("tir", .Event { id: state.leuko.created_by.id })
-        let _ = state.shots.insert(Shot { x: state.leuko.x, y: state.leuko.y - RADIUS, created_by })
+        let _ = state.leuko_shots.insert(Shot { x: state.leuko.x, y: state.leuko.y - RADIUS, dx: 0, dy: -sim.ONE, created_by })
+    }
+
+    fn is_over(game: LeukoGame, state: LeukoState, settings: sim.Settings) -> bool {
+        state.leuko.hits >= settings.get("leuko.vie")
     }
 
     fn objects(game: LeukoGame, state: LeukoState) -> Vec<sim.GameObject> {
@@ -74,16 +255,36 @@ impl sim.Game<LeukoState> for LeukoGame {
             name: "Leuko",
             x: state.leuko.x,
             y: state.leuko.y,
-            settings: ["leuko.vitesse", "leuko.cadence"],
+            settings: ["leuko.vitesse", "leuko.cadence", "leuko.vie"],
             created_by: state.leuko.created_by.clone(),
         }]
-        for i in 0..state.shots.slots.len() {
-            let .Some(shot) = state.shots.slots[i] else { continue }
+        for i in 0..state.leuko_shots.slots.len() {
+            let .Some(shot) = state.leuko_shots.slots[i] else { continue }
             objects.push(sim.GameObject {
                 name: "tir",
                 x: shot.x,
                 y: shot.y,
                 settings: ["tir.vitesse"],
+                created_by: shot.created_by.clone(),
+            })
+        }
+        for i in 0..state.microbes.slots.len() {
+            let .Some(microbe) = state.microbes.slots[i] else { continue }
+            objects.push(sim.GameObject {
+                name: "microbe",
+                x: microbe.x,
+                y: microbe.y,
+                settings: ["microbe.vitesse", "microbe.vie", "microbe.intervalle", "microbe.cadence"],
+                created_by: microbe.created_by.clone(),
+            })
+        }
+        for i in 0..state.microbe_shots.slots.len() {
+            let .Some(shot) = state.microbe_shots.slots[i] else { continue }
+            objects.push(sim.GameObject {
+                name: "tir",
+                x: shot.x,
+                y: shot.y,
+                settings: ["tir_microbe.vitesse"],
                 created_by: shot.created_by.clone(),
             })
         }

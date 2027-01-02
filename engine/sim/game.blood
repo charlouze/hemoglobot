@@ -106,11 +106,27 @@ pub fn Pool.insert<T>(mut pool: Pool<T>, move item: T) -> bool {
     false
 }
 
+/// Le hasard d'une partie : le tirage numéro `drawn` de la suite de sa graine.
+@derive(Copy, std.Json)
+pub struct Random {
+    pub seed: u64
+    pub drawn: u64
+}
+
+/// Un nombre de `0..n`.
+pub fn Random.below(mut random: Random, n: u64) -> u64 requires n > 0 {
+    let word = std.rand.splitmix_word(random.seed, random.drawn)
+    random.drawn += 1
+    word % n
+}
+
 /// Un jeu : ses règles, ses objets et ses réglages. `step` n'a ni horloge, ni disque, ni réseau.
 pub trait Game<S> {
     fn ticks_per_second(game: Self) -> u32 { 60 }
     fn settings(game: Self) -> Vec<Setting>
-    fn start(game: Self, settings: Settings, mut events: Events) -> S
-    fn step(game: Self, mut state: S, action: Action, settings: Settings, mut events: Events)
+    fn start(game: Self, settings: Settings, mut random: Random, mut events: Events) -> S
+    fn step(game: Self, mut state: S, action: Action, settings: Settings, mut random: Random, mut events: Events)
+    /// La fin de la partie, relue à chaque tick avec les réglages du moment.
+    fn is_over(game: Self, state: S, settings: Settings) -> bool
     fn objects(game: Self, state: S) -> Vec<GameObject>
 }

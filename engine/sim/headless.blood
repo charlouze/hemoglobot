@@ -41,6 +41,7 @@ priv struct RunReport {
     ticks_per_second: u32
     seed: u64
     hash: str
+    over: bool
     objects: Vec<ObjectReport>
 }
 
@@ -142,6 +143,7 @@ priv fn play<S: std.Json + std.Storable, G: Game<S>>(game: G, options: Options) 
     let hold_index: u64 = 0
     let ticks_held: u64 = 0
     for _ in 0..options.ticks {
+        if is_over(game, playthrough) { break }
         loop {
             if hold_index >= options.holds.len() || ticks_held < options.holds[hold_index].ticks { break }
             hold_index += 1
@@ -166,6 +168,7 @@ priv fn play<S: std.Json + std.Storable, G: Game<S>>(game: G, options: Options) 
         ticks_per_second: game.ticks_per_second(),
         seed: options.seed,
         hash: hex(hash(playthrough)),
+        over: is_over(game, playthrough),
         objects,
     }
     if options.json {
@@ -174,6 +177,7 @@ priv fn play<S: std.Json + std.Storable, G: Game<S>>(game: G, options: Options) 
         return Reply { code: 0, out }
     }
     let out = "ticks ${report.ticks} (${report.ticks_per_second} par seconde), graine ${report.seed}\nhash ${report.hash}\n"
+    if report.over { out.push("partie terminée\n") }
     for object in report.objects {
         out.push("${object.name} x=${object.x} y=${object.y}\n")
     }

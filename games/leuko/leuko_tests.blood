@@ -1,7 +1,20 @@
 namespace leuko
 
 /// Les valeurs que les tests ci-dessous supposent, distinctes de celles de `reglages.toml` que le créateur change.
-fn valid_settings() -> Vec<str> { ["leuko.vitesse = 5.0", "leuko.cadence = 8", "tir.vitesse = 10.0"] }
+fn valid_settings() -> Vec<str> {
+    [
+        "leuko.vitesse = 5.0"
+        "leuko.cadence = 8"
+        "leuko.vie = 3"
+        "tir.vitesse = 10.0"
+        "microbe.vitesse = 2.0"
+        "microbe.vie = 2"
+        // Aucun microbe n'arrive seul avant 3 600 ticks : les tests les placent eux-mêmes.
+        "microbe.intervalle = 3600"
+        "microbe.cadence = 600"
+        "tir_microbe.vitesse = 4.0"
+    ]
+}
 
 fn read(lines: Vec<str>) -> Result<sim.Settings, sim.Failure> {
     sim.read_settings(LeukoGame {}.settings(), std.text.join(lines, "\n"))
@@ -16,12 +29,189 @@ fn begin(seed: u64) -> sim.Playthrough<LeukoState> {
     sim.start(LeukoGame {}, seed, settings)
 }
 
-fn shots(state: LeukoState) -> Vec<Shot> {
+fn leuko_shots(state: LeukoState) -> Vec<Shot> {
     let out: Vec<Shot> = []
-    for i in 0..state.shots.slots.len() {
-        if state.shots.slots[i] is .Some(shot) { out.push(shot.clone()) }
+    for i in 0..state.leuko_shots.slots.len() {
+        if state.leuko_shots.slots[i] is .Some(shot) { out.push(shot.clone()) }
     }
     out
+}
+
+fn still() -> sim.Action { sim.Action { x: 0, y: 0 } }
+
+fn microbes(state: LeukoState) -> Vec<Microbe> {
+    let out: Vec<Microbe> = []
+    for i in 0..state.microbes.slots.len() {
+        if state.microbes.slots[i] is .Some(microbe) { out.push(microbe.clone()) }
+    }
+    out
+}
+
+fn microbe_shots(state: LeukoState) -> Vec<Shot> {
+    let out: Vec<Shot> = []
+    for i in 0..state.microbe_shots.slots.len() {
+        if state.microbe_shots.slots[i] is .Some(shot) { out.push(shot.clone()) }
+    }
+    out
+}
+
+/// Pose un microbe dans la partie, à un endroit choisi.
+fn place(mut p: sim.Playthrough<LeukoState>, x: i32, y: i32) -> u64 {
+    let created_by = sim.Event { id: p.next_event_id, tick: p.tick, kind: "arrivée", cause: .Start }
+    p.next_event_id += 1
+    let _ = p.state.microbes.insert(Microbe { x: x * sim.ONE, y: y * sim.ONE, hits: 0, last_hit: 0, ticks_since_shot: 0, touching: false, created_by: created_by.clone() })
+    created_by.id
+}
+
+/// Avance jusqu'à ce qu'un événement de ce type survienne.
+fn wait_for(mut p: sim.Playthrough<LeukoState>, kind: str) -> Option<sim.Event> {
+    for _ in 0..700 {
+        sim.advance(LeukoGame {}, mut p, still())
+        for event in p.events {
+            if event.kind == kind { return .Some(event.clone()) }
+        }
+    }
+    .None
+}
+
+test "microbes arrive from above the screen, at a place drawn from the seed, and come down" {
+    let a = begin(1)
+    let b = begin(2)
+    a.settings.values.insert("microbe.intervalle", 5)
+    b.settings.values.insert("microbe.intervalle", 5)
+    for _ in 0..5 {
+        sim.advance(LeukoGame {}, mut a, still())
+        sim.advance(LeukoGame {}, mut b, still())
+    }
+    assert microbes(a.state).len() == 1
+    let first = microbes(a.state)[0].clone()
+    assert first.y == -MICROBE_RADIUS
+    assert first.x >= MICROBE_RADIUS && first.x <= WIDTH - MICROBE_RADIUS
+    assert first.x != microbes(b.state)[0].x
+    assert first.created_by.kind == "arrivée"
+    assert first.created_by.cause == .Start
+    sim.advance(LeukoGame {}, mut a, still())
+    assert microbes(a.state)[0].y == -MICROBE_RADIUS + 2 * sim.ONE
+}
+
+test "a microbe fires toward Leuko, and its shot flies until it leaves the screen" {
+    let p = begin(1)
+    p.settings.values.insert("microbe.cadence", 10)
+    p.settings.values.insert("microbe.vitesse", 0)
+    let id = place(mut p, 30, 160)
+    assert wait_for(mut p, "tir").is_some()
+    // Leuko tire aussi : on attend le tir que cause le microbe.
+    for _ in 0..20 { sim.advance(LeukoGame {}, mut p, still()) }
+    let shot = microbe_shots(p.state)[0].clone()
+    assert shot.created_by.cause == .Event { id }
+    assert shot.dx > 0 && shot.dy > shot.dx
+    p.settings.values.insert("microbe.cadence", 600)
+    for _ in 0..300 { sim.advance(LeukoGame {}, mut p, still()) }
+    assert microbe_shots(p.state).len() == 0
+}
+
+test "a microbe loses a life point at each shot of Leuko, and disappears at zero" {
+    let p = begin(1)
+    p.settings.values.insert("microbe.vitesse", 0)
+    let id = place(mut p, 180, 300)
+    let .Some(first) = wait_for(mut p, "coup") else {
+        assert false
+        return
+    }
+    assert microbes(p.state)[0].hits == 1
+    let .Some(death) = wait_for(mut p, "destruction") else {
+        assert false
+        return
+    }
+    assert microbes(p.state).len() == 0
+    let .Event { id: last_hit } = death.cause else {
+        assert false
+        return
+    }
+    assert last_hit != first.id
+    assert last_hit != id
+}
+
+test "lowering the life of microbes destroys one already hit" {
+    let p = begin(1)
+    p.settings.values.insert("microbe.vitesse", 0)
+    p.settings.values.insert("microbe.vie", 5)
+    let _ = place(mut p, 180, 300)
+    let .Some(hit) = wait_for(mut p, "coup") else {
+        assert false
+        return
+    }
+    p.settings.values.insert("microbe.vie", 1)
+    sim.advance(LeukoGame {}, mut p, still())
+    assert microbes(p.state).len() == 0
+    assert p.events.any { event => event.kind == "destruction" && event.cause == .Event { id: hit.id } }
+}
+
+test "a microbe shot takes a life point from Leuko, and at zero the playthrough is over" {
+    let p = begin(1)
+    p.settings.values.insert("microbe.vitesse", 0)
+    p.settings.values.insert("microbe.cadence", 30)
+    p.settings.values.insert("microbe.vie", 100)
+    let _ = place(mut p, 180, 100)
+    assert wait_for(mut p, "coup").is_some()
+    // Le premier coup est celui de Leuko sur le microbe : on attend ceux qu'il reçoit.
+    for _ in 0..2000 { sim.advance(LeukoGame {}, mut p, still()) }
+    assert p.state.leuko.hits == 3
+    assert sim.is_over(LeukoGame {}, p)
+}
+
+test "a microbe that touches Leuko takes one life point, once per contact" {
+    let p = begin(1)
+    p.settings.values.insert("leuko.cadence", 600)
+    p.settings.values.insert("microbe.vitesse", 20 * sim.ONE)
+    let id = place(mut p, 180, 400)
+    let .Some(hit) = wait_for(mut p, "coup") else {
+        assert false
+        return
+    }
+    assert hit.cause == .Event { id }
+    for _ in 0..100 { sim.advance(LeukoGame {}, mut p, still()) }
+    assert p.state.leuko.hits == 1
+    assert microbes(p.state).len() == 0
+}
+
+/// Envoie des tirs de Leuko sur deux microbes alignés, le plus loin en première place du tableau.
+fn volley(shots: u64, life: i32) -> sim.Playthrough<LeukoState> {
+    let p = begin(1)
+    p.settings.values.insert("microbe.vitesse", 0)
+    p.settings.values.insert("leuko.cadence", 600)
+    p.settings.values.insert("tir.vitesse", 40 * sim.ONE)
+    p.settings.values.insert("microbe.vie", life)
+    let _ = place(mut p, 180, 370)
+    let _ = place(mut p, 180, 390)
+    for _ in 0..shots { let _ = p.state.leuko_shots.insert(Shot { x: 180 * sim.ONE, y: 410 * sim.ONE, dx: 0, dy: -sim.ONE, created_by: p.state.leuko.created_by.clone() }) }
+    sim.advance(LeukoGame {}, mut p, still())
+    p
+}
+
+test "a shot hits the first microbe on its way, and passes a dead one" {
+    let one = volley(1, 2)
+    assert microbes(one.state)[0].hits == 0
+    assert microbes(one.state)[1].hits == 1
+    let two = volley(2, 1)
+    assert microbes(two.state).len() == 0
+    assert two.events.len() == 4
+}
+
+test "a fast shot does not jump over a fast microbe" {
+    let p = begin(1)
+    p.settings.values.insert("tir.vitesse", 40 * sim.ONE)
+    p.settings.values.insert("microbe.vitesse", 20 * sim.ONE)
+    p.settings.values.insert("leuko.cadence", 1)
+    for gap in 0..60 {
+        let gap = gap.to_i32()
+        p.state.microbes = sim.Pool.new(1)
+        p.state.leuko_shots = sim.Pool.new(1)
+        let _ = p.state.leuko_shots.insert(Shot { x: 180 * sim.ONE, y: 400 * sim.ONE, dx: 0, dy: -sim.ONE, created_by: p.state.leuko.created_by.clone() })
+        let _ = place(mut p, 180, 390 - gap)
+        sim.advance(LeukoGame {}, mut p, still())
+        assert p.events.any { event => event.kind == "coup" }
+    }
 }
 
 /// Des actions tirées au hasard, souvent bien plus fortes que la vitesse de Leuko.
@@ -42,14 +232,14 @@ test "Leuko fires on its own, and each shot flies up until it leaves the screen"
     let p = begin(1)
     let still = sim.Action { x: 0, y: 0 }
     for _ in 0..8 { sim.advance(LeukoGame {}, mut p, still) }
-    assert shots(p.state).len() == 1
+    assert leuko_shots(p.state).len() == 1
     assert p.events.len() == 1
     assert p.events[0].kind == "tir"
-    let first = shots(p.state)[0].y
+    let first = leuko_shots(p.state)[0].y
     sim.advance(LeukoGame {}, mut p, still)
-    assert shots(p.state)[0].y == first - 10 * sim.ONE
+    assert leuko_shots(p.state)[0].y == first - 10 * sim.ONE
     for _ in 0..600 { sim.advance(LeukoGame {}, mut p, still) }
-    assert shots(p.state).len() <= 8
+    assert leuko_shots(p.state).len() <= 8
 }
 
 test "a full shot array refuses the new shot, without an event" {
@@ -58,7 +248,7 @@ test "a full shot array refuses the new shot, without an event" {
     p.settings.values.insert("tir.vitesse", sim.ONE)
     let still = sim.Action { x: 0, y: 0 }
     for _ in 0..200 { sim.advance(LeukoGame {}, mut p, still) }
-    assert shots(p.state).len() == SHOT_CAPACITY
+    assert leuko_shots(p.state).len() == LEUKO_SHOT_CAPACITY
     assert p.events.len() == 0
 }
 
@@ -75,12 +265,30 @@ test "every object names itself, its settings and the event that created it" {
     assert objects[1].settings.contains("tir.vitesse")
     assert objects[1].created_by.kind == "tir"
     assert objects[1].created_by.cause == .Event { id: objects[0].created_by.id }
+    assert objects[0].settings.contains("leuko.vie")
+    let id = place(mut p, 100, 100)
+    let microbe = LeukoGame {}.objects(p.state)[2].clone()
+    assert microbe.name == "microbe"
+    assert microbe.settings.contains("microbe.vie")
+    assert microbe.created_by.id == id
 }
 
-test "on many seeds and actions, Leuko stays on screen, no live shot leaves it and the hash repeats" {
+/// Une partie où les microbes arrivent et tirent souvent.
+fn begin_crowded(seed: u64) -> sim.Playthrough<LeukoState> {
+    let p = begin(seed)
+    p.settings.values.insert("microbe.intervalle", 20)
+    p.settings.values.insert("microbe.cadence", 30)
+    p
+}
+
+test "on many seeds and actions, Leuko stays on screen, no live shot leaves it, every event has its cause and the hash repeats" {
+    let hits: u64 = 0
+    let ended: u64 = 0
     for seed in 0..100 {
-        let p = begin(seed)
-        let q = begin(seed)
+        let p = begin_crowded(seed)
+        let q = begin_crowded(seed)
+        let seen: Set<u64> = Set.new()
+        for event in p.events { let _ = seen.insert(event.id) }
         let first = std.rand.seeded(seed)
         let second = std.rand.seeded(seed)
         for _ in 0..300 {
@@ -88,12 +296,27 @@ test "on many seeds and actions, Leuko stays on screen, no live shot leaves it a
             sim.advance(LeukoGame {}, mut q, random_action(mut second))
             assert p.state.leuko.x >= RADIUS && p.state.leuko.x <= WIDTH - RADIUS
             assert p.state.leuko.y >= RADIUS && p.state.leuko.y <= HEIGHT - RADIUS
-            for shot in shots(p.state) {
+            for shot in leuko_shots(p.state) {
                 assert shot.x >= 0 && shot.x <= WIDTH && shot.y >= 0 && shot.y <= HEIGHT
+            }
+            for shot in microbe_shots(p.state) {
+                assert shot.x >= 0 && shot.x <= WIDTH && shot.y >= 0 && shot.y <= HEIGHT
+            }
+            for event in p.events {
+                match event.cause {
+                    .Start => assert event.kind == "arrivée"
+                    .Event { id } => assert seen.contains(id)
+                    .Action { .. } => assert false
+                }
+                let _ = seen.insert(event.id)
+                if event.kind == "coup" { hits += 1 }
             }
             assert sim.hash(p) == sim.hash(q)
         }
+        if sim.is_over(LeukoGame {}, p) { ended += 1 }
     }
+    // Les parties ont bien connu des coups et des fins.
+    assert hits > 0 && ended > 0
 }
 
 test "every setting of Leuko is refused by its name when its value is invalid" {

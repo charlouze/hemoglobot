@@ -6,6 +6,7 @@ pub struct Playthrough<S> {
     pub seed: u64
     pub tick: u64
     pub next_event_id: u64
+    pub random: Random
     pub settings: Settings
     pub state: S
     /// Les événements du dernier tick, ou du début de la partie.
@@ -14,14 +15,21 @@ pub struct Playthrough<S> {
 
 pub fn start<S, G: Game<S>>(game: G, seed: u64, move settings: Settings) -> Playthrough<S> {
     let events = Events { tick: 0, next_id: 0, list: [] }
-    let state = game.start(settings, mut events)
-    Playthrough { seed, tick: 0, next_event_id: events.next_id, settings, state, events: events.list.clone() }
+    let random = Random { seed, drawn: 0 }
+    let state = game.start(settings, mut random, mut events)
+    Playthrough { seed, tick: 0, next_event_id: events.next_id, random, settings, state, events: events.list.clone() }
 }
 
+pub fn is_over<S, G: Game<S>>(game: G, playthrough: Playthrough<S>) -> bool {
+    game.is_over(playthrough.state, playthrough.settings)
+}
+
+/// Avance d'un tick. Une partie finie ne bouge plus.
 pub fn advance<S, G: Game<S>>(game: G, mut playthrough: Playthrough<S>, action: Action) {
+    if is_over(game, playthrough) { return }
     playthrough.tick += 1
     let events = Events { tick: playthrough.tick, next_id: playthrough.next_event_id, list: [] }
-    game.step(mut playthrough.state, action, playthrough.settings, mut events)
+    game.step(mut playthrough.state, action, playthrough.settings, mut playthrough.random, mut events)
     playthrough.next_event_id = events.next_id
     playthrough.events = events.list.clone()
 }

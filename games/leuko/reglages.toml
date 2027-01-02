@@ -3,6 +3,16 @@
 [leuko]
 vitesse = 5.0  # points par tick, de 0.5 à 20
 cadence = 8    # ticks entre deux tirs, de 1 à 600
+vie = 3        # coups avant la fin de la partie, de 1 à 100
 
 [tir]
 vitesse = 10.0 # points par tick, de 1 à 40
+
+[microbe]
+vitesse = 1.5     # points par tick, de 0.5 à 20
+vie = 3           # tirs de Leuko avant de disparaître, de 1 à 100
+intervalle = 60   # ticks entre deux arrivées, de 1 à 3600
+cadence = 90      # ticks entre deux tirs, de 1 à 600
+
+[tir_microbe]
+vitesse = 4.0     # points par tick, de 1 à 40

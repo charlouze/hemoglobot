@@ -20,6 +20,15 @@ test "a headless run gives the final state and the hash of the playthrough" {
     assert reply.out.contains("\"objects\":[]")
 }
 
+test "a run stops when the playthrough is over, and says so" {
+    let line = "--seed 7 --ticks 100 --actions [{\"ticks\":100,\"x\":3,\"y\":0}]"
+    assert run_probe("$line --json").out.contains("\"ticks\":3,")
+    assert run_probe("$line --json").out.contains("\"over\":true")
+    assert run_probe(line).out.contains("partie terminée\n")
+    assert run_probe("--seed 7 --ticks 1 --json").out.contains("\"over\":false")
+    assert !run_probe("--seed 7 --ticks 1").out.contains("terminée")
+}
+
 test "ticks past the last action get no movement" {
     let short = run_probe("--seed 7 --ticks 3 --actions [{\"ticks\":1,\"x\":1,\"y\":0}] --json")
     let long = run_probe("--seed 7 --ticks 3 --actions [{\"ticks\":1,\"x\":1,\"y\":0},{\"ticks\":2,\"x\":0,\"y\":0}] --json")
