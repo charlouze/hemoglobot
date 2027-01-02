@@ -12,6 +12,8 @@ Toute commande `hglob` donne avec `--json` une sortie qu'un programme peut lire,
 
 `hglob dev` ouvre un jeu dans le navigateur pour le créer. Par défaut, seule la machine qui le lance y accède ; une option de cette machine, choisie une fois pour tous les jeux, l'ouvre à tous ses réseaux, VPN compris. La commande donne un lien par réseau, qui reste le même d'un lancement à l'autre, et le jeu refuse tout accès sans un de ces liens.
 
+Quand `hglob dev` est relancé, une page déjà ouverte se recharge d'elle-même avec le nouveau code et commence une nouvelle partie.
+
 `hglob build` construit le jeu publié : un site statique où les réglages sont intégrés et où la boucle « montrer, dire, choisir » est absente.
 
 ## Partie
@@ -25,3 +27,7 @@ Chaque objet donne son nom, les réglages qui le gouvernent et l'événement qui
 ## Réglages
 
 Les réglages d'un jeu s'écrivent en TOML, et le jeu les valide. Une valeur refusée, un réglage inconnu ou un réglage manquant donne une erreur qui nomme le réglage et ce qui est attendu.
+
+Sous `hglob dev`, un changement valide des réglages s'applique à la partie en cours dès le tick suivant, y compris aux objets déjà présents. Pendant une demande, il attend la reprise de la partie.
+
+Sous `hglob dev`, un changement invalide laisse à la partie ses derniers réglages valides, et la page montre l'erreur.

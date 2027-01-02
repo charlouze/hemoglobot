@@ -52,11 +52,19 @@ async function load(file) {
   if (!response.ok) throw new Error(file + ' : ' + response.status);
   return new Uint8Array(await response.arrayBuffer());
 }
-const [wasm, settings] = await Promise.all([load('jeu.wasm'), load('reglages.toml')]);
+let [wasm, settings] = await Promise.all([load('jeu.wasm'), load('reglages.toml')]);
 const game = (await WebAssembly.instantiate(wasm, {})).instance.exports;
 game.__wasm_call_ctors?.();
-const settingsAt = game.blood_alloc(settings.length || 1, 16) >>> 0;
-new Uint8Array(game.memory.buffer, settingsAt, settings.length).set(settings);
+// Les réglages de la partie, copiés dans la mémoire du jeu.
+let settingsAt;
+function copySettings(bytes) {
+  const at = game.blood_alloc(bytes.length || 1, 16) >>> 0;
+  new Uint8Array(game.memory.buffer, at, bytes.length).set(bytes);
+  if (settingsAt !== undefined) game.blood_free(settingsAt, settings.length || 1);
+  settingsAt = at;
+  settings = bytes;
+}
+copySettings(settings);
 const out = game.blood_alloc(OUT_SIZE, 16) >>> 0;
 
 let handle = 0n;
@@ -229,5 +237,36 @@ requestAnimationFrame(function loop(now) {
   if (drawing.over && message.hidden) show('Partie terminée', 'Touchez, cliquez ou appuyez sur Espace pour rejouer.');
   requestAnimationFrame(loop);
 });
+</script>
+"#
+
+/// Sous `hglob dev` seulement, à la fin du script de la page : la partie en cours reçoit les nouveaux réglages.
+pub const DEV_APPLY: str = r#"
+// L'opération `WEB_SETTINGS` de `sim.web`.
+const SETTINGS = 4;
+window.applySettings = (text) => {
+  copySettings(new TextEncoder().encode(text));
+  // Le tick suivant relit le dessin : le relire ici rejouerait les effets du dernier.
+  call(SETTINGS);
+};
+if (window.news) window.applySettings(window.news.settings_text);
+"#
+
+/// Sous `hglob dev` seulement : un script à part, qui marche même quand le jeu ne démarre pas.
+/// Il recharge la page après un relancement et montre le refus des réglages. `LAUNCH` nomme le lancement.
+pub const DEV_NEWS: str = r#"<script type="module">
+const banner = document.body.appendChild(document.createElement('pre'));
+banner.setAttribute('role', 'alert');
+banner.hidden = true;
+banner.style.cssText = 'position: fixed; top: 0; left: 0; right: 0; margin: 0; padding: 1em; white-space: pre-wrap; '
+  + 'background: #ffd7d7; color: #5c0000; font: 1rem system-ui, sans-serif; pointer-events: none;';
+new EventSource('nouvelles').onmessage = (event) => {
+  const news = JSON.parse(event.data);
+  if (news.launch !== 'LAUNCH') return location.reload();
+  banner.hidden = !news.error;
+  banner.textContent = news.error ? 'Réglages refusés, la partie garde les précédents :\n' + news.error : '';
+  window.news = news;
+  window.applySettings?.(news.settings_text);
+};
 </script>
 "#

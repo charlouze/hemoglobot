@@ -85,28 +85,118 @@ priv fn write_config(path: str, text: str) needs { std.sys.Fs } fails { std.sys.
 /// Ce que `hglob dev` sert, sous le secret.
 priv struct Files {
     secret: str
+    /// Tiré à chaque lancement : une page servie par un autre se recharge.
+    launch: str
     wasm: Vec<u8>
+}
+
+/// Ce que `hglob dev` pousse aux pages ouvertes.
+@derive(std.Json)
+priv struct News {
+    launch: str
+    /// Le texte des derniers réglages valides.
     settings_text: str
+    /// Pourquoi le fichier actuel est refusé.
+    error: Option<str>
+}
+
+priv struct SettingsState {
+    /// Ce que la dernière lecture du fichier a donné.
+    seen: str
+    news: News
+}
+
+/// Le verrou est linéaire : à consommer sur toutes les sorties.
+priv fn drop_watched(move watched: std.sync.Mutex<SettingsState>) { let _ = std.sync.Mutex.into_inner(move watched) }
+
+priv const NEWS_TOPIC: str = "nouvelles"
+
+/// Met `news` à jour après une lecture du fichier, et dit si elle a changé quelque chose.
+/// `read` et `check` échouent avec le message à montrer ; `check` n'est appelé que sur un texte nouveau.
+priv fn refresh(mut watched: SettingsState, read: Result<str, str>, check: |str| -> Result<(), str>) -> bool {
+    let seen = match read {
+        .Ok(text) => "ok:$text"
+        .Err(message) => "err:$message"
+    }
+    if seen == watched.seen { return false }
+    watched.seen = seen
+    let checked: Result<str, str> = match read {
+        .Ok(text) => match check(text) {
+            .Ok(_) => .Ok(text.clone())
+            .Err(message) => .Err(message.clone())
+        }
+        .Err(message) => .Err(message.clone())
+    }
+    match checked {
+        .Ok(text) => { watched.news.settings_text = text.clone(); watched.news.error = .None }
+        .Err(message) => watched.news.error = .Some(message.clone())
+    }
+    true
+}
+
+@derive(std.Json)
+priv struct Refusal {
+    error: sim.Failure
+}
+
+/// Le message d'une réponse d'échec en JSON.
+priv fn message_of(reply: sim.Reply) -> str {
+    try { std.json.decode<Refusal>(reply.out)?.error.message.clone() } catch { std.json.Bad { .. } => reply.out.clone() }
 }
 
 /// Le secret est le premier segment du chemin : les adresses relatives de la page le gardent.
-priv layer DevServer(files: Files): http.App {
+priv layer DevServer(files: Files, watched: view std.sync.Mutex<SettingsState>): http.Exchange needs { http.SseHub } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {}
-    fn handle(mut req: http.Request) -> http.Response {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         let path = req.path()
         let prefix = std.bytes.of_str("/${files.secret}/")
         if path.len() < prefix.len() || !std.crypto.ct_eq(path[0..prefix.len()], prefix.view_of()) {
-            return http.Response.text(403, "Accès refusé : ouvrez le lien que donne `hglob dev`.")
+            return .Reply(http.Response.text(403, "Accès refusé : ouvrez le lien que donne `hglob dev`."))
         }
-        let file = std.text.from_utf8_slice(path[prefix.len()..path.len()]) catch { std.Malformed { .. } => return http.Response.status(404) }
+        let file = std.text.from_utf8_slice(path[prefix.len()..path.len()]) catch { std.Malformed { .. } => return .Reply(http.Response.status(404)) }
+        if file == NEWS_TOPIC {
+            // La page reçoit tout de suite l'état présent, puis chaque changement.
+            let now = watched.with(|mut w: SettingsState| std.json.encode(w.news))
+            let _ = http.SseHub.subscribe(meta.conn_id, NEWS_TOPIC)
+            let _ = http.SseHub.push_to(meta.conn_id, http.SseFrame.data(now))
+            return .Sse { head: http.ResponseHead.sse() }
+        }
         let response = match file {
-            "" => http.Response.text(200, page.INDEX.clone()).with_content_type("text/html; charset=utf-8")
+            "" => http.Response.text(200, dev_page(files.launch)).with_content_type("text/html; charset=utf-8")
             "jeu.wasm" => http.Response.bytes(200, files.wasm.clone()).with_content_type("application/wasm")
-            "reglages.toml" => http.Response.text(200, files.settings_text.clone())
-            _ => return http.Response.status(404)
+            "reglages.toml" => {
+                let settings = watched.with(|mut w: SettingsState| w.news.settings_text.clone())
+                http.Response.text(200, settings)
+            }
+            _ => return .Reply(http.Response.status(404))
         }
         // Un relancement change le jeu sans changer le lien : rien à garder en cache.
-        response.with_header("Cache-Control", "no-store")
+        .Reply(response.with_header("Cache-Control", "no-store"))
+    }
+}
+
+/// La page du jeu publié, plus ce que seul `hglob dev` lui donne.
+priv fn dev_page(launch: str) -> str {
+    page.INDEX.replace("</script>", "${page.DEV_APPLY}</script>\n${page.DEV_NEWS.replace("LAUNCH", launch)}")
+}
+
+/// Relit les réglages du jeu et dit aux pages ce qui a changé.
+priv layer SettingsWatch(dir: str, binary: str, watched: view std.sync.Mutex<SettingsState>): http.Ticker needs { http.SseHub, std.sys.Fs, std.sys.Process } {
+    fn on_tick(_now_ms: u64) -> http.TickAction {
+        let read: Result<str, str> = match read_settings_file(dir, true) {
+            .Ok(text) => .Ok(text.clone())
+            .Err(reply) => .Err(message_of(reply))
+        }
+        // shortcut: la validation bloque le serveur le temps d'un lancement du jeu, à chaque changement du fichier.
+        let changed = watched.with(|mut w: SettingsState| {
+            let updated = refresh(mut w, read, |text: str| -> Result<(), str> {
+                let reply = launch_game(binary, check_args(text, true), true)
+                if reply.code == 0 { .Ok(()) } else { .Err(message_of(reply)) }
+            })
+            if updated { Option.Some(std.json.encode(w.news)) } else { Option.None }
+        })
+        if changed is .Some(news) { let _ = http.SseHub.publish(NEWS_TOPIC, http.SseFrame.data(news.clone())) }
+        http.TickAction.Continue
     }
 }
 
@@ -188,9 +278,11 @@ priv fn dev(dir: str, settings_text: str, json: bool) -> sim.Reply needs { std.s
 }
 
 /// Compile le jeu, donne les liens et sert sur `listener`.
-priv fn serve_game(dir: str, settings_text: str, config: Config, hosts: Vec<str>, config_file: str, listener: std.os.Fd, json: bool) -> sim.Reply needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio } {
+priv fn serve_game(dir: str, settings_text: str, config: Config, hosts: Vec<str>, config_file: str, listener: std.os.Fd, json: bool) -> sim.Reply needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio } {
     let wasm_file = ".blood/hglob/dev/jeu.wasm"
-    if compile_wasm(dir, settings_text, wasm_file, json) is .Err(reply) { return reply.clone() }
+    // Le programme natif de `hglob dev` est à part : un `hglob run` pendant qu'il tourne ne le change pas.
+    let native = ".blood/hglob/dev/jeu"
+    if compile_wasm(dir, settings_text, json, native, wasm_file) is .Err(reply) { return reply.clone() }
     let built = std.path.join(dir, wasm_file)
     let wasm = std.sys.Fs.read(built) catch {
         std.sys.IoError { .. } => return sim.error_reply("build_failed", "impossible de lire $built", json)
@@ -207,12 +299,17 @@ priv fn serve_game(dir: str, settings_text: str, config: Config, hosts: Vec<str>
     }
     let failed = sim.error_reply("serve_failed", "le serveur s'est arrêté", json)
     std.sys.Stdio.write_out(std.bytes.of_str(out)) catch { std.sys.IoError { .. } => return failed }
-    let files = Files { secret: config.secret.clone(), wasm: move wasm, settings_text: settings_text.clone() }
-    provide { DevServer(files) } {
-        http.serve_on(listener, http.ServeOptions {}, |_ms: u64| -> http.TickAction { http.TickAction.Continue }) catch {
+    let tag = std.sys.Random.bytes(8) catch { std.os.Errno { .. } => return failed }
+    let files = Files { secret: config.secret.clone(), launch: std.enc.hex_str(tag), wasm: move wasm }
+    let news = News { launch: files.launch.clone(), settings_text: settings_text.clone(), error: .None }
+    let watched = std.sync.Mutex.new(SettingsState { seen: "ok:$settings_text", news })
+    defer drop_watched(move watched)
+    let binary = std.path.join(dir, native)
+    provide { http.SseHub.Memory(http.SseHubConfig {}), http.WorkerLane.None, http.PipeLane.None, DevServer(files, watched), SettingsWatch(dir.clone(), binary, watched) } {
+        http.serve_exchange_on(listener, http.ServeOptions { tick_ms: .Some(200) }) catch {
             std.sys.IoError { .. } => return failed,
             e => return sim.error_reply("serve_failed", "le serveur s'est arrêté : ${e}", json),
         }
-    }
+    } catch { std.sys.IoError { .. } => return failed }
     failed
 }

@@ -278,8 +278,8 @@ test('a slow machine slows the playthrough down and skips no tick', async () => 
 
 // `hglob dev` avec la configuration de machine de `dir`, jamais celle de l'humain.
 const devs = new Set();
-async function dev() {
-  const child = spawn(hglob, ['dev', GAME, '--json'], { cwd: ROOT, env: { ...process.env, XDG_CONFIG_HOME: join(dir, 'config') } });
+async function dev(cwd = ROOT, config = 'config') {
+  const child = spawn(hglob, ['dev', GAME, '--json'], { cwd, env: { ...process.env, XDG_CONFIG_HOME: join(dir, config) } });
   devs.add(child);
   const exited = new Promise((done) => child.on('exit', done));
   let out = '';
@@ -291,13 +291,17 @@ async function dev() {
   return { ...JSON.parse(line), exited, stop };
 }
 const status = async (link) => (await fetch(link)).status;
-
-test('hglob dev serves the game under one lasting link, and nothing without its secret', async () => {
-  const file = join(dir, 'config', 'hglob', 'config.toml');
+async function freePort() {
   const free = createServer();
   await new Promise((done) => free.listen(0, '0.0.0.0', done));
   const { port } = free.address();
   await new Promise((done) => free.close(done));
+  return port;
+}
+
+test('hglob dev serves the game under one lasting link, and nothing without its secret', async () => {
+  const file = join(dir, 'config', 'hglob', 'config.toml');
+  const port = await freePort();
   await mkdir(join(dir, 'config', 'hglob'), { recursive: true });
   await writeFile(file, `port = ${port}\n`, { mode: 0o644 });
   const outside = Object.values(networkInterfaces()).flat().filter((at) => at.family === 'IPv4' && !at.internal).map((at) => at.address);
@@ -346,4 +350,55 @@ test('hglob dev serves the game under one lasting link, and nothing without its 
   assert.equal(await status(server.links[0]), 200);
   assert.equal(await status(link), 403);
   await server.stop();
+});
+
+// La vitesse, en unités par tick, d'un microbe déjà à l'écran.
+const microbeSpeed = () => evaluate(`(async () => {
+  const seen = () => ({ tick: probe.drawing.tick, all: probe.drawing.shapes.filter((shape) => shape.color === '#7bc043') });
+  const before = seen();
+  await new Promise((done) => setTimeout(done, 200));
+  const after = seen();
+  const microbe = before.all[0];
+  const later = after.all.find((shape) => shape.object_id === microbe?.object_id);
+  return later && (later.y - microbe.y) / 65536 / (after.tick - before.tick);
+})()`);
+
+test('under hglob dev, the running playthrough follows the settings, and the page a relaunch', async () => {
+  assert.doesNotMatch(await readFile(join(ROOT, site, 'index.html'), 'utf8'), /EventSource|window\.applySettings/, 'rien de tel dans le jeu publié');
+  const original = (await readFile(join(ROOT, GAME, 'reglages.toml'), 'utf8')).replace(/^vie = 3 +#.*$/m, 'vie = 100');
+  const copy = await copyWith('live', original);
+  const file = join(copy, GAME, 'reglages.toml');
+  const withSpeed = (speed) => writeFile(file, original.replace(/^vitesse = 1\.5 /m, `vitesse = ${speed} `));
+  await withSpeed('1.5');
+  await mkdir(join(dir, 'live-config', 'hglob'), { recursive: true });
+  await writeFile(join(dir, 'live-config', 'hglob', 'config.toml'), `port = ${await freePort()}\n`);
+  let server = await dev(copy, 'live-config');
+  const [link] = server.links;
+  await send('Page.navigate', { url: `${link}?seed=1` });
+  await until('window.probe?.drawing?.shapes.some((shape) => shape.color === "#7bc043")');
+  assert.equal(await microbeSpeed(), 1.5);
+
+  await withSpeed('0.5');
+  await sleep(1000);
+  assert.equal(await microbeSpeed(), 0.5, 'un microbe déjà là suit le réglage');
+
+  await withSpeed('999');
+  await until('document.querySelector("pre")?.hidden === false');
+  assert.match(await evaluate('document.querySelector("pre").textContent'), /microbe\.vitesse : valeur refusée/);
+  assert.equal(await microbeSpeed(), 0.5, 'la partie garde ses derniers réglages valides');
+  assert.match(await (await fetch(`${link}reglages.toml`)).text(), /^vitesse = 0\.5 /m);
+
+  await withSpeed('2.0');
+  await until('document.querySelector("pre").hidden');
+  await sleep(100);
+  assert.equal(await microbeSpeed(), 2);
+  assert.equal(await evaluate('probe.starts'), 1, 'sans relancer la partie');
+
+  await evaluate('window.before = true');
+  await server.stop();
+  server = await dev(copy, 'live-config');
+  await until('!window.before && window.probe?.drawing?.tick > 0', 30000);
+  assert.equal(await evaluate('probe.starts'), 1);
+  await server.stop();
+  assert.deepEqual(errors, []);
 });

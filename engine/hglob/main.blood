@@ -44,7 +44,11 @@ priv fn compile(dir: str, args: Vec<str>, json: bool) -> Result<(), sim.Reply> n
 /// Compile le programme natif du jeu et lui passe les arguments de `run`.
 priv fn run_game(dir: str, args: Vec<str>, json: bool) -> sim.Reply needs { std.sys.Process } {
     if compile(dir, ["-o", ".blood/hglob/jeu"], json) is .Err(reply) { return reply.clone() }
-    let binary = std.path.join(dir, ".blood/hglob/jeu")
+    launch_game(std.path.join(dir, ".blood/hglob/jeu"), args, json)
+}
+
+/// Lance le programme natif d'un jeu.
+priv fn launch_game(binary: str, args: Vec<str>, json: bool) -> sim.Reply needs { std.sys.Process } {
     // `/` en tête de chemin relatif : le programme se cherche depuis ici, pas dans le PATH.
     let run = std.sys.command(if binary.starts_with("/") { binary.clone() } else { "./$binary" })
     run.args = args.clone()
@@ -54,11 +58,17 @@ priv fn run_game(dir: str, args: Vec<str>, json: bool) -> sim.Reply needs { std.
     relay(ran.status, ran.stdout, ran.stderr, json)
 }
 
-/// Valide les réglages par le programme natif, puis compile le jeu en WebAssembly dans `out`.
-priv fn compile_wasm(dir: str, settings_text: str, out: str, json: bool) -> Result<(), sim.Reply> needs { std.sys.Process } {
+/// La partie de zéro tick qui ne fait que valider les réglages.
+priv fn check_args(settings_text: str, json: bool) -> Vec<str> {
     let check: Vec<str> = ["--seed", "0", "--ticks", "0", "--settings", settings_text.clone()]
     if json { check.push("--json") }
-    let checked = run_game(dir, check, json)
+    check
+}
+
+/// Valide les réglages par le programme natif, compilé dans `native`, puis compile le jeu en WebAssembly dans `out`.
+priv fn compile_wasm(dir: str, settings_text: str, json: bool, native: str, out: str) -> Result<(), sim.Reply> needs { std.sys.Process } {
+    if compile(dir, ["-o", native.clone()], json) is .Err(reply) { return .Err(reply.clone()) }
+    let checked = launch_game(std.path.join(dir, native), check_args(settings_text, json), json)
     if checked.code != 0 { return .Err(checked) }
     let target = ["--target", "wasm32-unknown-unknown", "--emit", "cdylib", "-o"].to_vec()
     target.push(out.clone())
@@ -68,7 +78,7 @@ priv fn compile_wasm(dir: str, settings_text: str, out: str, json: bool) -> Resu
 /// Construit le site statique d'un jeu : la page, le jeu en WebAssembly et ses réglages, que le programme
 /// natif a d'abord validés.
 priv fn build_site(dir: str, settings_text: str, json: bool) -> sim.Reply needs { std.sys.Fs, std.sys.Process } {
-    if compile_wasm(dir, settings_text, "$SITE/jeu.wasm", json) is .Err(reply) { return reply.clone() }
+    if compile_wasm(dir, settings_text, json, ".blood/hglob/jeu", "$SITE/jeu.wasm") is .Err(reply) { return reply.clone() }
     let site = std.path.join(dir, SITE)
     write_site(site, settings_text) catch {
         std.sys.IoError { .. } => return sim.error_reply("write_failed", "impossible d'écrire le site dans $site", json)

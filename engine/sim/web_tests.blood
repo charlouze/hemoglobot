@@ -56,3 +56,17 @@ test "the page gets no playthrough from refused settings, and restarting frees t
     assert second != 0
     assert ask(WEB_HASH, first, 0, 0, "").0 == 0
 }
+
+test "new settings apply from the next tick, and refused or late ones change nothing" {
+    let (h, _) = ask(WEB_START, 0, 5, 0, "dot.step = 2")
+    let _ = ask(WEB_STEP, h, 1, 0, "")
+    assert ask(WEB_SETTINGS, h, 0, 0, "dot.step = 5").0 == 1
+    let _ = ask(WEB_STEP, h, 1, 0, "")
+    assert ask(WEB_SETTINGS, h, 0, 0, "dot.step = 99").0 == 0
+    let _ = ask(WEB_STEP, h, 1, 0, "")
+    assert ask(WEB_DRAW, h, 0, 0, "").1.contains("\"player_x\":12,")
+    // Trois ticks : la partie est finie, plus rien ne la change.
+    let finished = ask(WEB_HASH, h, 0, 0, "").0
+    assert ask(WEB_SETTINGS, h, 0, 0, "dot.step = 1").0 == 0
+    assert ask(WEB_HASH, h, 0, 0, "").0 == finished
+}

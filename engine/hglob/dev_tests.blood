@@ -61,19 +61,36 @@ test "a configuration hglob cannot read as meant is an error that names the file
 }
 
 test "every request without the secret is refused, and the link serves the game" {
-    let files = Files { secret: "s3cr3t-s3cr3t-s3cr3t", wasm: [0u8, 97u8], settings_text: "vie = 3\n" }
-    provide { DevServer(files) } {
-        for target in ["/", "/jeu.wasm", "/reglages.toml", "/s3cr3t-s3cr3t-s3cr3t", "/s3cr3t-s3cr3t-s3cr3T/",
+    let news = News { launch: "l1", settings_text: "vie = 3\n", error: .None }
+    let watched = std.sync.Mutex.new(SettingsState { seen: "", news })
+    defer drop_watched(move watched)
+    let files = Files { secret: "s3cr3t-s3cr3t-s3cr3t", launch: "l1", wasm: [0u8, 97u8] }
+    provide { std.sys.Random.Fixed, http.SseHub.Memory(http.SseHubConfig {}), DevServer(files, watched) } {
+        for target in ["/", "/jeu.wasm", "/reglages.toml", "/nouvelles", "/s3cr3t-s3cr3t-s3cr3t", "/s3cr3t-s3cr3t-s3cr3T/",
             "/autre/s3cr3t-s3cr3t-s3cr3t/", "/?secret=s3cr3t-s3cr3t-s3cr3t"] {
-            assert http.call(.Get, target).status == 403
+            assert http.call_exchange(http.TestReq.get(target)).status == 403
         }
-        assert http.call(.Post, "/reglages.toml").status == 403
+        assert http.call_exchange(http.TestReq.post("/reglages.toml")).status == 403
         for target in ["/s3cr3t-s3cr3t-s3cr3t/", "/s3cr3t-s3cr3t-s3cr3t/?seed=1", "/s3cr3t-s3cr3t-s3cr3t/jeu.wasm",
-            "/s3cr3t-s3cr3t-s3cr3t/reglages.toml"] {
-            assert http.call(.Get, target).status == 200
+            "/s3cr3t-s3cr3t-s3cr3t/reglages.toml", "/s3cr3t-s3cr3t-s3cr3t/nouvelles"] {
+            assert http.call_exchange(http.TestReq.get(target)).status == 200
         }
-        assert http.call(.Get, "/s3cr3t-s3cr3t-s3cr3t/ailleurs").status == 404
-    }
+        assert http.call_exchange(http.TestReq.get("/s3cr3t-s3cr3t-s3cr3t/ailleurs")).status == 404
+    } catch { std.sys.IoError { .. } => assert false }
+}
+
+priv fn refuses_bad(text: str) -> Result<(), str> { if text == "bad" { .Err("vie : valeur refusée") } else { .Ok(()) } }
+
+test "a refused or unreadable settings file keeps the last valid settings until it is fixed" {
+    let watched = SettingsState { seen: "ok:a", news: News { launch: "l1", settings_text: "a", error: .None } }
+    assert !refresh(mut watched, .Ok("a"), refuses_bad)
+    assert refresh(mut watched, .Ok("bad"), refuses_bad)
+    assert watched.news.settings_text == "a" && watched.news.error == (.Some("vie : valeur refusée"))
+    assert !refresh(mut watched, .Ok("bad"), refuses_bad)
+    assert refresh(mut watched, .Err("fichier absent"), refuses_bad)
+    assert watched.news.settings_text == "a" && watched.news.error == (.Some("fichier absent"))
+    assert refresh(mut watched, .Ok("b"), refuses_bad)
+    assert watched.news.settings_text == "b" && watched.news.error.is_none()
 }
 
 test "an open machine gives one link per address, a closed one only its own" {
