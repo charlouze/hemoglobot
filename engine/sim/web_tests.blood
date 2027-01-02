@@ -1,0 +1,131 @@
+namespace sim
+
+/// Un jeu minimal : un point que l'action déplace, fini après trois ticks.
+@derive(Copy)
+priv struct Dot {}
+
+@derive(Copy, std.Json)
+priv struct DotState {
+    x: i32
+    ticks: u64
+}
+
+impl Game<DotState> for Dot {
+    fn settings(game: Dot) -> Vec<Setting> { [Setting { path: "dot.step", kind: .Int, min: 1, max: 9 }] }
+    fn start(game: Dot, settings: Settings, mut random: Random, mut events: Events) -> DotState { DotState { x: 0, ticks: 0 } }
+    fn step(game: Dot, mut state: DotState, action: Action, settings: Settings, mut random: Random, mut events: Events) {
+        state.x += action.x * settings.get("dot.step")
+        state.ticks += 1
+        let _ = events.emit_on("coup", .Start, 7)
+    }
+    fn effects(game: Dot, state: DotState, event: Event) -> Vec<Effect> { [.Flash, .Shake] }
+    fn is_over(game: Dot, state: DotState, settings: Settings) -> bool { state.ticks >= 3 }
+    fn objects(game: Dot, state: DotState) -> Vec<GameObject> {
+        [GameObject { name: "point", x: state.x, y: 0, settings: ["dot.step"], created_by: Event { id: 7, tick: 0, kind: "arrivée", cause: .Start, object_id: 7 } }]
+    }
+    fn screen(game: Dot) -> Screen { Screen { width: 10, height: 20, color: "black" } }
+    fn player(game: Dot, state: DotState) -> (i32, i32) { (state.x, 0) }
+    fn draw(game: Dot, state: DotState) -> Vec<Shape> { [Shape { object_id: 7, x: state.x, y: 0, radius: 1, color: "red" }] }
+}
+
+priv fn ask(op: u32, h: u64, a: i32, b: i32, text: str) -> (u64, str) {
+    let out: Vec<u8> = Vec.filled(4096, 0u8)
+    let settings_text = std.bytes.of_str(text)
+    let n = web<DotState, Dot>(Dot {}, op, h, a, b, settings_text.view_of(), mut out.items.slice_mut(0, 4096))
+    if op != WEB_DRAW && op != WEB_OBJECTS && op != WEB_REPLAY && op != WEB_HISTORY { return (n, "") }
+    (n, std.text.from_utf8(out.slice(0, n)) catch { std.Malformed { .. } => "illisible" })
+}
+
+test "the page starts a playthrough, steps it, draws it and reads the same hash as a run" {
+    let (h, _) = ask(WEB_START, 0, 5, 0, "dot.step = 2")
+    assert h != 0
+    let _ = ask(WEB_STEP, h, 3, 0, "")
+    let (_, drawing) = ask(WEB_DRAW, h, 0, 0, "")
+    assert drawing == "{\"tick\":1,\"ticks_per_second\":60,\"over\":false,\"screen\":{\"width\":10,\"height\":20,\"color\":\"black\"},\"player_x\":6,\"player_y\":0,\"shapes\":[{\"object_id\":7,\"x\":6,\"y\":0,\"radius\":1,\"color\":\"red\"}],\"effects\":[{\"object_id\":7,\"kind\":\"Flash\"},{\"object_id\":7,\"kind\":\"Shake\"}]}"
+    let settings = match read_settings(Dot {}.settings(), "dot.step = 2") {
+        .Ok(settings) => settings
+        .Err(_) => Settings { values: Map.new() }
+    }
+    let same = start(Dot {}, 5, settings)
+    advance(Dot {}, mut same, Action { x: 3, y: 0 })
+    assert ask(WEB_HASH, h, 0, 0, "").0 == hash(same)
+}
+
+test "the page reads each object with its name and the values of its settings" {
+    let (h, _) = ask(WEB_START, 0, 5, 0, "dot.step = 2")
+    let (_, objects) = ask(WEB_OBJECTS, h, 0, 0, "")
+    assert objects == "[{\"object_id\":7,\"name\":\"point\",\"settings\":[{\"path\":\"dot.step\",\"value\":\"2\"}]}]"
+}
+
+test "the page gets no playthrough from refused settings, and restarting frees the previous one" {
+    assert ask(WEB_START, 0, 5, 0, "dot.step = 99").0 == 0
+    let (first, _) = ask(WEB_START, 0, 5, 0, "dot.step = 2")
+    let (second, _) = ask(WEB_START, first, 6, 0, "dot.step = 2")
+    assert second != 0
+    assert ask(WEB_HASH, first, 0, 0, "").0 == 0
+}
+
+test "new settings apply from the next tick, and refused or late ones change nothing" {
+    let (h, _) = ask(WEB_START, 0, 5, 0, "dot.step = 2")
+    let _ = ask(WEB_STEP, h, 1, 0, "")
+    assert ask(WEB_SETTINGS, h, 0, 0, "dot.step = 5").0 == 1
+    let _ = ask(WEB_STEP, h, 1, 0, "")
+    assert ask(WEB_SETTINGS, h, 0, 0, "dot.step = 99").0 == 0
+    let _ = ask(WEB_STEP, h, 1, 0, "")
+    assert ask(WEB_DRAW, h, 0, 0, "").1.contains("\"player_x\":12,")
+    // Trois ticks : la partie est finie, plus rien ne la change.
+    let finished = ask(WEB_HASH, h, 0, 0, "").0
+    assert ask(WEB_SETTINGS, h, 0, 0, "dot.step = 1").0 == 0
+    assert ask(WEB_HASH, h, 0, 0, "").0 == finished
+}
+
+test "the page keeps the replay of its playthrough, and plays it again up to any tick" {
+    let (h, _) = ask(WEB_START, 0, 5, 0, "dot.step = 2")
+    let _ = ask(WEB_STEP, h, 1, 0, "")
+    let after_one = ask(WEB_HASH, h, 0, 0, "").0
+    let _ = ask(WEB_SETTINGS, h, 0, 0, "dot.step = 5")
+    let _ = ask(WEB_STEP, h, 1, 0, "")
+    let (length, replay) = ask(WEB_REPLAY, h, 0, 0, "")
+    assert length == replay.len()
+    assert replay == "{\"seed\":5,\"ticks_per_second\":60,\"settings\":\"dot.step = 2\",\"changes\":[{\"tick\":1,\"settings\":\"dot.step = 5\"}],\"actions\":[{\"ticks\":2,\"action\":{\"x\":1,\"y\":0}}]}"
+    let (again, _) = ask(WEB_LOAD, 0, -1, 0, replay)
+    assert ask(WEB_HASH, again, 0, 0, "").0 == ask(WEB_HASH, h, 0, 0, "").0
+    assert ask(WEB_REPLAY, again, 0, 0, "").1 == replay
+    let (cut, _) = ask(WEB_LOAD, again, 1, 0, replay)
+    assert ask(WEB_REPLAY, cut, 0, 0, "").1.contains("\"actions\":[{\"ticks\":1,")
+    assert ask(WEB_HASH, again, 0, 0, "").0 == 0
+    // Coupée au tick 1, la partie a le hash de ce tick, avant le changement de réglages qui l'a suivi.
+    assert ask(WEB_HASH, cut, 0, 0, "").0 == after_one
+    // Un replay refusé ne libère pas la partie en cours.
+    assert ask(WEB_LOAD, cut, -1, 0, "{}").0 == 0
+    assert ask(WEB_HASH, cut, 0, 0, "").0 != 0
+}
+
+test "a replay too long for the buffer gives its length without being cut" {
+    let (h, _) = ask(WEB_START, 0, 5, 0, "dot.step = 2")
+    let out: Vec<u8> = Vec.filled(4, 0u8)
+    let n = web<DotState, Dot>(Dot {}, WEB_REPLAY, h, 0, 0, std.bytes.of_str("").view_of(), mut out.items.slice_mut(0, 4))
+    assert n == ask(WEB_REPLAY, h, 0, 0, "").0 && n > 4
+    assert out[0] == 0u8
+}
+
+test "the page reads the history of an object, and plays a version from the moment before the pause" {
+    let (h, _) = ask(WEB_START, 0, 5, 0, "dot.step = 2")
+    let _ = ask(WEB_STEP, h, 1, 0, "")
+    let _ = ask(WEB_STEP, h, 1, 0, "")
+    let (length, history) = ask(WEB_HISTORY, h, 7, 0, "")
+    assert length == history.len() && history.contains("\"tick\":2,\"kind\":\"coup\"")
+    // Moins de 2,5 secondes : le moment est le début de la partie.
+    let (moment, _) = ask(WEB_MOMENT, h, 0, 0, "")
+    let (version, _) = ask(WEB_VERSION, moment, 0, 0, "dot.step = 5")
+    assert version != 0 && ask(WEB_DRAW, version, 0, 0, "").1.starts_with("{\"tick\":0,")
+    let _ = ask(WEB_STEP, version, 1, 0, "")
+    assert ask(WEB_DRAW, version, 0, 0, "").1.contains("\"player_x\":5,")
+    // La partie en pause n'a pas bougé.
+    assert ask(WEB_DRAW, h, 0, 0, "").1.contains("\"player_x\":4,")
+    assert ask(WEB_VERSION, moment, 0, 0, "dot.step = 99").0 == 0
+    let _ = ask(WEB_DROP, version, 0, 0, "")
+    assert ask(WEB_HASH, version, 0, 0, "").0 == 0
+    let _ = ask(WEB_DROP_MOMENT, moment, 0, 0, "")
+    assert ask(WEB_VERSION, moment, 0, 0, "dot.step = 5").0 == 0
+}

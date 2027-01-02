@@ -1,0 +1,63 @@
+namespace hglob
+
+fn call(line: str) -> sim.Reply needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let args: Vec<str> = []
+    for word in line.split(" ") { args.push(word.clone()) }
+    cli(args)
+}
+
+test "a missing or unknown command or game is an error a program can read" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled, http.DnsLookup, http.Client.Reactor(local_client()) } {
+        assert call("--json").out.contains("\"code\":\"missing_argument\"")
+        assert call("walk --json").out.contains("\"code\":\"unknown_command\"")
+        assert call("run --json").out.contains("\"code\":\"missing_argument\"")
+        assert call("run --seed 1 --json").out.contains("\"code\":\"missing_argument\"")
+        assert call("run nowhere --settings x --json").out.contains("\"code\":\"unknown_argument\"")
+        assert call("run nowhere --seed 1 --json").out == "{\"error\":{\"code\":\"unknown_game\",\"message\":\"jeu inconnu : nowhere\"}}\n"
+        assert call("run nowhere").out == "erreur : jeu inconnu : nowhere\n"
+        assert call("run nowhere").code == 1
+    }
+}
+
+test "a game that crashes is an error a program can read, never an empty reply" {
+    let reply = relay(.Code { code: 101 }, "", "assertion failed", true)
+    assert reply.code == 1
+    assert reply.out.contains("\"code\":\"game_crashed\"")
+    assert reply.out.contains("assertion failed")
+    assert relay(.Signal { number: 9 }, "", "", true).out.contains("\"code\":\"game_crashed\"")
+    let own = relay(.Code { code: 1 }, "erreur : argument manquant : --seed\n", "", false)
+    assert own.code == 1 && own.out == "erreur : argument manquant : --seed\n"
+}
+
+test "a settings file that cannot be handed to the game is an error before anything is built" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled, http.DnsLookup, http.Client.Reactor(local_client()) } {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("jeu") catch { std.sys.IoError { .. } => assert false }
+            std.sys.Fs.write("jeu/package.blood", []) catch { std.sys.IoError { .. } => assert false }
+            let missing = call("run jeu --seed 1 --json")
+            assert missing.code == 1
+            assert missing.out.contains("\"code\":\"unreadable_settings\"") && missing.out.contains("jeu/reglages.toml")
+            std.sys.Fs.write("jeu/reglages.toml", [255u8]) catch { std.sys.IoError { .. } => assert false }
+            assert call("run jeu --json").out.contains("\"code\":\"unreadable_settings\"")
+            std.sys.Fs.write("jeu/reglages.toml", [0u8]) catch { std.sys.IoError { .. } => assert false }
+            assert call("run jeu --json").out.contains("\"code\":\"invalid_toml\"")
+            let huge: Vec<u8> = Vec.filled(100001, '#')
+            std.sys.Fs.write("jeu/reglages.toml", huge) catch { std.sys.IoError { .. } => assert false }
+            assert call("run jeu --json").out.contains("\"code\":\"unreadable_settings\"")
+        }
+    }
+}
+
+test "build refuses what it cannot build before writing anything" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled, http.DnsLookup, http.Client.Reactor(local_client()) } {
+        assert call("build --json").out.contains("\"code\":\"missing_argument\"")
+        assert call("build nowhere --json").out.contains("\"code\":\"unknown_game\"")
+        assert call("build nowhere --seed 1 --json").out.contains("\"code\":\"unknown_argument\"")
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("jeu") catch { std.sys.IoError { .. } => assert false }
+            std.sys.Fs.write("jeu/package.blood", []) catch { std.sys.IoError { .. } => assert false }
+            assert call("build jeu --json").out.contains("\"code\":\"unreadable_settings\"")
+            assert !(std.sys.Fs.exists("jeu/.blood") catch { std.sys.IoError { .. } => true })
+        }
+    }
+}

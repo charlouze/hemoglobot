@@ -1,0 +1,7 @@
+Package {
+    name: "leuko"
+    entry: "leuko.main"
+    caps: [.Env, .Stdio]
+    ffi: Ffi { symbols: ["hg"] }
+    deps: [Dep { name: "sim", caps: [] }]
+}

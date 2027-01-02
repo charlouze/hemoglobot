@@ -1,0 +1,24 @@
+/// Le branchement du jeu sur le Moteur : il n'y a rien à y changer.
+namespace starter
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        // Un replay illisible arrête le programme.
+        let input = if sim.wants_replay(args) {
+            try { std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()? } catch {
+                std.sys.IoError { .. } => return 1,
+                std.Malformed { .. } => return 1,
+            }
+        } else { "" }
+        let reply = sim.headless(NewGame {}, args, input)
+        std.sys.Stdio.write_out(std.bytes.of_str(reply.out)) catch { std.sys.IoError { .. } => return 1 }
+        reply.code
+    }
+}
+
+/// La partie jouée par la page : voir `sim.web`.
+@export("hg")
+pub fn hg(op: u32, h: u64, a: i32, b: i32, settings_text: [u8], mut out: [u8]) -> u64 {
+    sim.web(NewGame {}, op, h, a, b, settings_text, mut out)
+}

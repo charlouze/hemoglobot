@@ -1,0 +1,200 @@
+/// Les demandes que `hglob dev` garde en mémoire, et les appels de la page et de l'agent qui les font avancer.
+namespace hglob
+
+/// Après un appel de `wait`, le nombre de tours du serveur pendant lesquels un agent est à l'écoute (2 s).
+priv const LISTENING_TURNS: u64 = 10
+
+/// Ce que la page envoie.
+@derive(std.Json)
+priv struct Content {
+    phrase: str
+    object: sim.DescribedObject
+    history: Vec<sim.Event>
+    replay: sim.Replay
+}
+
+/// Ce que `wait` donne à l'agent.
+@derive(std.Json)
+priv struct Delivery {
+    id: u64
+    phrase: str
+    object: sim.DescribedObject
+    history: Vec<sim.Event>
+    replay: sim.Replay
+}
+
+/// Une version telle que la page la joue : tous les réglages, ceux de la pause avec les siens.
+@derive(std.Json)
+priv struct PlayedVersion {
+    name: str
+    settings: str
+}
+
+@derive(std.Json)
+priv struct Status {
+    state: sim.Request.State
+    listening: bool
+    versions: Vec<PlayedVersion>
+}
+
+@derive(Copy, std.Json)
+priv struct Registered {
+    id: u64
+}
+
+@derive(Copy, std.Json)
+priv struct Sent {
+    id: u64
+    versions: u64
+}
+
+priv struct Stored {
+    request: sim.Request
+    /// Lâché à la clôture, avec les versions : un replay peut peser lourd.
+    content: Option<Content>
+    /// Les réglages en cours à la pause.
+    settings: str
+    versions: Vec<sim.Version>
+}
+
+pub struct Requests {
+    /// Le lancement de `hglob dev` : les numéros y repartent de 1.
+    launch: str
+    stored: Vec<Stored>
+    listening: u64
+}
+
+/// Un appel de la page ou de l'agent ; `launch` est le lancement de `hglob dev` qu'il nomme, vide s'il n'en nomme pas.
+priv struct Call {
+    method: str
+    path: str
+    launch: str
+    body: str
+}
+
+priv struct HttpAnswer {
+    status: u16
+    body: str
+}
+
+pub fn Requests.new(launch: str) -> Requests { Requests { launch: launch.clone(), stored: [], listening: 0 } }
+
+/// Un tour du serveur a passé.
+pub fn Requests.turn(mut requests: Requests) { requests.listening = requests.listening.saturating_sub(1) }
+
+priv fn ok(body: str) -> HttpAnswer { HttpAnswer { status: 200, body: body.clone() } }
+
+priv fn refused(code: str, message: str) -> HttpAnswer {
+    HttpAnswer { status: 400, body: sim.error_reply(code, message, true).out.clone() }
+}
+
+priv fn failed(failure: sim.Failure) -> HttpAnswer { refused(failure.code, failure.message) }
+
+priv fn status(requests: Requests, at: u64) -> HttpAnswer {
+    let playable: Vec<PlayedVersion> = []
+    let at_pause = requests.stored[at].settings.clone()
+    for version in requests.stored[at].versions {
+        match sim.write_settings(at_pause, version.settings) {
+            .Ok(settings) => playable.push(PlayedVersion { name: version.name.clone(), settings: settings.clone() })
+            .Err(failure) => return failed(failure)
+        }
+    }
+    let shown = Status { state: requests.stored[at].request.state, listening: requests.listening > 0, versions: playable.clone() }
+    ok(std.json.encode(shown))
+}
+
+priv fn close(mut requests: Requests, at: u64) {
+    requests.stored[at].content = .None
+    requests.stored[at].versions = []
+}
+
+priv fn post(mut requests: Requests, body: str) -> HttpAnswer {
+    let content = std.json.decode<Content>(body) catch {
+        std.json.Bad { .. } => return refused("invalid_request", "demande illisible")
+    }
+    let id = requests.stored.len() + 1
+    let settings = content.replay.current_settings()
+    requests.stored.push(Stored { request: sim.Request.new(id), content: .Some(content.clone()), settings, versions: [] })
+    ok(std.json.encode(Registered { id }))
+}
+
+/// Remet la plus ancienne demande en attente ; sans aucune, note qu'un agent écoute.
+priv fn deliver(mut requests: Requests) -> HttpAnswer {
+    for i in 0..requests.stored.len() {
+        if requests.stored[i].request.state != .Pending { continue }
+        let .Some(content) = requests.stored[i].content.clone() else { continue }
+        if requests.stored[i].request.deliver() is .Err(failure) { return failed(failure) }
+        // Cet agent s'en va avec elle : il n'écoute plus.
+        requests.listening = 0
+        let delivery = Delivery {
+            id: requests.stored[i].request.id,
+            phrase: content.phrase.clone(),
+            object: content.object.clone(),
+            history: content.history.clone(),
+            replay: content.replay.clone(),
+        }
+        return ok(std.json.encode(delivery))
+    }
+    requests.listening = LISTENING_TURNS
+    ok("{}")
+}
+
+/// Les chemins que `route` sert.
+priv fn routed(path: str) -> bool { path == "attente" || path == "demandes" || path.starts_with("demandes/") }
+
+/// `check` contrôle la réponse de l'agent sur les réglages de la pause ; `keep` écrit ceux de la version gardée
+/// et rend les nouvelles à donner à la page.
+priv fn route(
+    mut requests: Requests,
+    call: Call,
+    check: |str, str| -> Result<Vec<sim.Version>, sim.Reply>,
+    keep: |sim.Version| -> Result<str, str>,
+) -> HttpAnswer {
+    let method = call.method.clone()
+    let path = call.path.clone()
+    let body = call.body.clone()
+    // La page dit son lancement, pour ne pas toucher à la demande d'un autre.
+    if path.starts_with("demandes/") && !path.ends_with("/versions") && call.launch != requests.launch {
+        return refused("unknown_request", "demande d'un autre lancement")
+    }
+    if method == "POST" && path == "demandes" { return post(mut requests, body) }
+    if method == "POST" && path == "attente" { return deliver(mut requests) }
+    let words = path.split("/")
+    if words.len() < 2 || words[0] != "demandes" { return HttpAnswer { status: 404, body: "" } }
+    let id = std.num.parse_u64(words[1]) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+    if id == 0 || id > requests.stored.len() { return refused("unknown_request", "demande inconnue : ${words[1]}") }
+    let at = id - 1
+    if method == "GET" && words.len() == 2 { return status(requests, at) }
+    if method != "POST" || words.len() != 3 { return HttpAnswer { status: 404, body: "" } }
+    if words[2] == "abandon" {
+        if requests.stored[at].request.abandon() is .Err(failure) { return failed(failure) }
+        close(mut requests, at)
+        return status(requests, at)
+    }
+    if words[2] == "versions" {
+        // Une demande close ou déjà répondue le dit avant qu'on lise ses versions.
+        let next = requests.stored[at].request
+        if next.answer() is .Err(failure) { return failed(failure) }
+        let versions = match check(requests.stored[at].settings, body) {
+            .Ok(versions) => versions
+            .Err(reply) => return HttpAnswer { status: 400, body: reply.out.clone() }
+        }
+        requests.stored[at].request = next
+        requests.stored[at].versions = versions.clone()
+        return ok(std.json.encode(Sent { id, versions: versions.len() }))
+    }
+    if words[2] == "choix" {
+        let next = requests.stored[at].request
+        if next.choose() is .Err(failure) { return failed(failure) }
+        let chosen = std.num.parse_u64(body) catch { std.Malformed { .. } => std.u64.MAX, std.Overflow { .. } => std.u64.MAX }
+        if chosen >= requests.stored[at].versions.len() { return refused("invalid_request", "version inconnue : $body") }
+        let news = match keep(requests.stored[at].versions[chosen]) {
+            .Ok(news) => news
+            .Err(message) => return refused("write_failed", message)
+        }
+        requests.stored[at].request = next
+        close(mut requests, at)
+        return ok(news)
+    }
+    HttpAnswer { status: 404, body: "" }
+}

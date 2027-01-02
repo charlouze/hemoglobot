@@ -1,0 +1,98 @@
+/// Les règles de votre jeu : un pion ramasse des cibles, et la partie finit à la dernière. Remplacez-les.
+namespace starter
+
+pub const WIDTH: i32 = 360 * sim.ONE
+pub const HEIGHT: i32 = 640 * sim.ONE
+/// Le rayon du pion et des cibles.
+pub const RADIUS: i32 = 16 * sim.ONE
+
+@derive(Copy)
+pub struct NewGame {}
+
+@derive(std.Json)
+pub struct Body {
+    pub x: i32
+    pub y: i32
+    /// L'événement qui l'a créé : il nomme l'objet.
+    pub created_by: sim.Event
+}
+
+@derive(std.Json)
+pub struct State {
+    pub pawn: Body
+    pub target: Body
+    /// Les cibles ramassées.
+    pub taken: i32
+}
+
+/// Un corps rond reste entier à l'écran.
+priv fn within(at: i32, end: i32) -> i32 { std.num.clamp(at, RADIUS, end - RADIUS) }
+
+priv fn touching(a: Body, b: Body) -> bool {
+    let x = (a.x - b.x).to_i64()
+    let y = (a.y - b.y).to_i64()
+    let reach = 2 * RADIUS.to_i64()
+    x * x + y * y <= reach * reach
+}
+
+/// Une cible à une place tirée au hasard.
+priv fn target(cause: sim.Cause, mut random: sim.Random, mut events: sim.Events) -> Body {
+    let created_by = events.emit("arrivée", cause)
+    let x = RADIUS + random.below((WIDTH - 2 * RADIUS).to_u64()).to_i32()
+    let y = RADIUS + random.below((HEIGHT - 2 * RADIUS).to_u64()).to_i32()
+    Body { x, y, created_by }
+}
+
+impl sim.Game<State> for NewGame {
+    /// Chaque réglage de `reglages.toml` se déclare ici, avec ses bornes.
+    fn settings(game: NewGame) -> Vec<sim.Setting> {
+        [
+            sim.Setting { path: "pion.vitesse", kind: .Decimal, min: sim.ONE / 2, max: 20 * sim.ONE }
+            sim.Setting { path: "cible.nombre", kind: .Int, min: 1, max: 1000 }
+        ]
+    }
+
+    fn start(game: NewGame, settings: sim.Settings, mut random: sim.Random, mut events: sim.Events) -> State {
+        let created_by = events.emit("arrivée", .Start)
+        let pawn = Body { x: WIDTH / 2, y: HEIGHT / 2, created_by }
+        State { pawn, target: target(.Start, mut random, mut events), taken: 0 }
+    }
+
+    /// Un tick : ni horloge, ni disque, ni réseau.
+    fn step(game: NewGame, mut state: State, action: sim.Action, settings: sim.Settings, mut random: sim.Random, mut events: sim.Events) {
+        let speed = settings.get("pion.vitesse")
+        state.pawn.x = within(state.pawn.x + std.num.clamp(action.x, -speed, speed), WIDTH)
+        state.pawn.y = within(state.pawn.y + std.num.clamp(action.y, -speed, speed), HEIGHT)
+        if !touching(state.pawn, state.target) { return }
+        state.taken += 1
+        let taken_event = events.emit_on("prise", .Event { id: state.target.created_by.id }, state.target.created_by.id)
+        state.target = target(.Event { id: taken_event.id }, mut random, mut events)
+    }
+
+    fn is_over(game: NewGame, state: State, settings: sim.Settings) -> bool {
+        state.taken >= settings.get("cible.nombre")
+    }
+
+    fn objects(game: NewGame, state: State) -> Vec<sim.GameObject> {
+        [
+            sim.GameObject { name: "pion", x: state.pawn.x, y: state.pawn.y, settings: ["pion.vitesse"], created_by: state.pawn.created_by.clone() }
+            sim.GameObject { name: "cible", x: state.target.x, y: state.target.y, settings: ["cible.nombre"], created_by: state.target.created_by.clone() }
+        ]
+    }
+
+    fn screen(game: NewGame) -> sim.Screen { sim.Screen { width: WIDTH / sim.ONE, height: HEIGHT / sim.ONE, color: "#101828" } }
+
+    fn player(game: NewGame, state: State) -> (i32, i32) { (state.pawn.x, state.pawn.y) }
+
+    fn draw(game: NewGame, state: State) -> Vec<sim.Shape> {
+        [
+            sim.Shape { object_id: state.target.created_by.id, x: state.target.x, y: state.target.y, radius: RADIUS, color: "#ffb000" }
+            sim.Shape { object_id: state.pawn.created_by.id, x: state.pawn.x, y: state.pawn.y, radius: RADIUS, color: "#f2f0e6" }
+        ]
+    }
+
+    /// La cible ramassée explose. La page joue aussi `Flash` et `Shake`.
+    fn effects(game: NewGame, state: State, event: sim.Event) -> Vec<sim.Effect> {
+        if event.kind == "prise" { [.Explosion] } else { [] }
+    }
+}

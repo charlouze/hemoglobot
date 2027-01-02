@@ -1,0 +1,141 @@
+/// La boucle « montrer, dire, choisir » : la demande, ses versions et le moment d'où elles partent.
+namespace sim
+
+@derive(Copy, Eq, std.Json)
+pub enum Request.State {
+    Pending
+    Delivered
+    Answered
+    Closed
+}
+
+/// L'identité et l'état d'une demande. Ce qu'elle dit (phrase, objet, réglages, histoire, replay) n'est pas ici.
+@derive(Copy, std.Json)
+pub struct Request {
+    pub id: u64
+    pub state: Request.State
+}
+
+pub fn Request.new(id: u64) -> Request { Request { id, state: .Pending } }
+
+priv fn closed(request: Request) -> Failure {
+    Failure { code: "request_closed", message: "la demande ${request.id} est close" }
+}
+
+/// La remet à un agent, une seule fois.
+pub fn Request.deliver(mut request: Request) -> Result<(), Failure> {
+    if request.state == .Closed { return .Err(closed(request)) }
+    if request.state != .Pending {
+        return .Err(Failure { code: "request_not_pending", message: "la demande ${request.id} a déjà été remise" })
+    }
+    request.state = .Delivered
+    .Ok(())
+}
+
+pub fn Request.answer(mut request: Request) -> Result<(), Failure> {
+    if request.state == .Closed { return .Err(closed(request)) }
+    if request.state == .Answered {
+        return .Err(Failure { code: "request_answered", message: "la demande ${request.id} a déjà sa réponse" })
+    }
+    request.state = .Answered
+    .Ok(())
+}
+
+/// Close la demande sur la version que l'humain garde.
+pub fn Request.choose(mut request: Request) -> Result<(), Failure> {
+    if request.state == .Closed { return .Err(closed(request)) }
+    if request.state != .Answered {
+        return .Err(Failure { code: "request_unanswered", message: "la demande ${request.id} n'a pas encore de versions" })
+    }
+    request.state = .Closed
+    .Ok(())
+}
+
+pub fn Request.abandon(mut request: Request) -> Result<(), Failure> {
+    if request.state == .Closed { return .Err(closed(request)) }
+    request.state = .Closed
+    .Ok(())
+}
+
+/// L'état de la partie d'où partent toutes les versions d'une demande, avec le replay qui y mène.
+pub struct Moment<S> {
+    pub playthrough: Playthrough<S>
+    pub replay: Replay
+}
+
+/// 2,5 secondes avant la pause, là où s'arrête le replay, ou le début d'une partie plus courte.
+priv fn moment_tick(replay: Replay) -> u64 {
+    replay.ticks().saturating_sub(replay.ticks_per_second.to_u64() * 5 / 2)
+}
+
+/// Rejoue `source` une fois, jusqu'à son moment. `source` reste intacte.
+pub fn Moment.before_pause<S: std.Storable + std.Clone, G: Game<S>>(game: G, source: Replay) -> Result<Moment<S>, Failure> {
+    match replayed(game, source, moment_tick(source), |_playthrough: Playthrough<S>| {}) {
+        .Ok(live) => .Ok(Moment { playthrough: live.playthrough.clone(), replay: live.replay.clone() })
+        .Err(failure) => .Err(failure.clone())
+    }
+}
+
+/// La partie d'une version : une copie du moment, avec les réglages de la version. Son replay remplace celui de
+/// la partie quand l'humain la garde.
+pub fn Moment.play_version<S: std.Storable + std.Clone, G: Game<S>>(moment: Moment<S>, game: G, settings_text: str) -> Result<Replayable<S>, Failure> {
+    let live = Replayable { playthrough: moment.playthrough.clone(), replay: moment.replay.clone() }
+    if live.change(game, settings_text) is .Err(failure) { return .Err(failure.clone()) }
+    .Ok(live)
+}
+
+/// Une réponse jouable à une demande : un nom et les seuls réglages qu'elle change, par leur chemin.
+@derive(std.Json)
+pub struct Version {
+    pub name: str
+    pub settings: Map<str, std.json.Value>
+}
+
+priv fn invalid_versions(message: str) -> Failure { Failure { code: "invalid_versions", message: message.clone() } }
+
+/// Lit la réponse d'un agent, une liste JSON de versions, et la contrôle sur les réglages `settings_text` de la
+/// partie. Une seule version invalide les refuse toutes, avec toutes les erreurs.
+pub fn read_versions(declared: Vec<Setting>, settings_text: str, text: str) -> Result<Vec<Version>, Failure> {
+    let versions = std.json.decode<Vec<Version>>(text) catch {
+        std.json.Bad { at, field, expected, found } => {
+            let named = if field is .Some(name) { ", champ `$name`" } else { "" }
+            return .Err(invalid_versions("versions illisibles à l'octet $at$named : attendu $expected, trouvé $found"))
+        }
+    }
+    if versions.len() < 2 || versions.len() > 3 {
+        return .Err(invalid_versions("une réponse a deux ou trois versions, reçu ${versions.len()}"))
+    }
+    let problems: Vec<str> = []
+    for i in 0..versions.len() {
+        let name = versions[i].name.trim().clone()
+        if name.is_empty() {
+            name = "version ${i + 1}"
+            problems.push("$name : nom manquant")
+        }
+        let numbers: Map<str, std.json.Value> = Map.new()
+        for path in versions[i].settings.keys_view() {
+            let .Some(value) = versions[i].settings.lookup(path) else { continue }
+            let .Some(at) = declaration_index(declared, path) else {
+                problems.push("$name : ${unknown_setting(declared, path)}")
+                continue
+            }
+            // Seul un nombre que TOML sait écrire passe : un entier démesuré, par exemple, ne l'est pas.
+            let one: Map<str, std.json.Value> = Map.new()
+            one.insert(path.clone(), value.clone())
+            if value is std.json.Value.Number && write_settings(settings_text, one) is .Ok(_) {
+                numbers.insert(path.clone(), value.clone())
+            } else {
+                problems.push("$name : $path : valeur refusée, attendu ${expected(declared[at])}")
+            }
+        }
+        let checked = match write_settings(settings_text, numbers) {
+            .Ok(changed) => read_settings(declared, changed)
+            .Err(failure) => Result<Settings, Failure>.Err(failure.clone())
+        }
+        if checked is .Err(failure) {
+            for line in failure.message.lines() { problems.push("$name : $line") }
+        }
+    }
+    if !problems.is_empty() { return .Err(invalid_versions(std.text.join(problems, "\n"))) }
+    .Ok(versions.clone())
+}

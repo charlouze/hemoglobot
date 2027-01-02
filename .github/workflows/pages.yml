@@ -1,0 +1,47 @@
+# Construit Leuko sur chaque pull request, et le met en ligne sur GitHub Pages à chaque fusion sur `main`.
+name: Pages
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+# Les exécutions d'une même branche se suivent : une fusion plus ancienne ne finit pas après une plus récente.
+concurrency:
+  group: pages-${{ github.ref }}
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Installe la version de Blood que le dépôt épingle
+        run: |
+          version=$(sed -n 's/.*toolchain: "\(.*\)".*/\1/p' workspace.blood)
+          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version "$version"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Construit le site de Leuko
+        run: |
+          blood build hglob.main -o "$RUNNER_TEMP/hglob"
+          "$RUNNER_TEMP/hglob" build games/leuko
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: games/leuko/.blood/hglob/site
+
+  deploy:
+    # `needs` : une construction qui échoue laisse en ligne le jeu précédent.
+    needs: build
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@v5

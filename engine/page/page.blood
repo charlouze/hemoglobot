@@ -1,0 +1,688 @@
+/// La page d'un jeu : elle change le clavier, la souris et le doigt en actions et dessine les formes
+/// que le jeu décrit, sans rien savoir de lui. Elle attend à côté d'elle `jeu.wasm` et `reglages.toml`.
+namespace page
+
+// Dans le script et le style, des apostrophes seulement : `"#` fermerait la chaîne.
+pub const INDEX: str = r#"<!doctype html>
+<html lang="fr">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hemoglobot</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: black; }
+  * { touch-action: none; user-select: none; -webkit-user-select: none; }
+  canvas { display: block; width: 100%; height: 100%; }
+  button { min-width: 44px; min-height: 44px; padding: .25em .75em; border: 1px solid white;
+           border-radius: .5em; background: rgba(0, 0, 0, .6); color: white; font: 1rem system-ui, sans-serif; }
+  body > button { position: fixed; z-index: 2; top: .5em; right: .5em; }
+  button[hidden] { display: none; }
+  div { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
+        padding: 1em; background: rgba(0, 0, 0, .6); color: white; font: 1.25rem system-ui, sans-serif; text-align: center; }
+  div[hidden] { display: none; }
+</style>
+<canvas aria-label="Partie"></canvas>
+<div role="status" hidden></div>
+<button type="button">Pause</button>
+<script type="module">
+const ONE = 65536;
+// Bien plus loin que ce qu'un jeu parcourt en un tick : il borne lui-même à sa vitesse.
+const FAR = 1000 * ONE;
+// Au-delà, la partie ralentit au lieu de courir après l'horloge.
+const MAX_TICKS_PER_FRAME = 4;
+const OUT_SIZE = 1 << 20;
+// Le coin en haut à droite que prend le bouton « Pause », sous son plus long libellé, en points d'écran.
+const BUTTON_WIDTH = 120, BUTTON_HEIGHT = 52;
+// La durée des effets, en millisecondes, et la secousse la plus forte, en unités du jeu. Le flash reste plus
+// court que l'écart entre deux coups à la cadence livrée, pour clignoter au lieu de rester allumé.
+const FLASH = 80, EXPLOSION = 300, SHAKE = 250, SHAKE_SIZE = 8;
+// Les opérations de `sim.web`.
+const START = 0, STEP = 1, DRAW = 2;
+const KEYS = {
+  ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1],
+  KeyA: [-1, 0], KeyD: [1, 0], KeyW: [0, -1], KeyS: [0, 1],
+};
+
+const canvas = document.querySelector('canvas');
+const context = canvas.getContext('2d');
+const message = document.querySelector('div');
+const button = document.querySelector('button');
+
+function show(...lines) {
+  message.replaceChildren(...lines.map((line) => Object.assign(document.createElement('p'), { textContent: line })));
+  message.hidden = false;
+}
+const broken = () => show('Le jeu ne marche pas.', 'Rechargez la page.');
+addEventListener('error', broken);
+addEventListener('unhandledrejection', broken);
+
+async function load(file) {
+  const response = await fetch(file);
+  if (!response.ok) throw new Error(file + ' : ' + response.status);
+  return new Uint8Array(await response.arrayBuffer());
+}
+let [wasm, settings] = await Promise.all([load('jeu.wasm'), load('reglages.toml')]);
+const game = (await WebAssembly.instantiate(wasm, {})).instance.exports;
+game.__wasm_call_ctors?.();
+// Les réglages de la partie, copiés dans la mémoire du jeu.
+let settingsAt;
+function copySettings(bytes) {
+  const at = game.blood_alloc(bytes.length || 1, 16) >>> 0;
+  new Uint8Array(game.memory.buffer, at, bytes.length).set(bytes);
+  if (settingsAt !== undefined) game.blood_free(settingsAt, settings.length || 1);
+  settingsAt = at;
+  settings = bytes;
+}
+copySettings(settings);
+const out = game.blood_alloc(OUT_SIZE, 16) >>> 0;
+
+// Une partie à l'écran : sa poignée, son dernier dessin, où il est peint et ses effets, tenus par la page seule :
+// la simulation ne les connaît pas.
+const playthroughOf = (handle, name) => ({ handle, name, drawing: undefined, view: { scale: 1, left: 0, top: 0 },
+  flashes: new Map(), explosions: [], shakeUntil: 0 });
+// Les parties à l'écran : la partie en cours, ou les versions d'une demande jouées.
+let playthroughs = [playthroughOf(0n)];
+// Celle que la souris ou le doigt mène, et que lisent la pause et la désignation.
+let lead = playthroughs[0];
+// Celle d'où se calcule l'action vers la cible : la partie menée, ou une version encore en jeu quand elle a fini.
+let reference = lead;
+let owed = 0;
+// La cible de la souris ou du doigt, en virgule fixe ; `drag` retient d'où part le doigt.
+let target = null;
+let drag = null;
+const held = new Set();
+let paused = false;
+// La désignation, que seule la page de `hglob dev` ajoute à la pause (`DEV_DESIGNATION`). Elle donne `tap(event)`,
+// `draw()`, `refresh()` quand les réglages changent et `resume()` ; `DEV_LOOP` lui donne `changed(objet)`.
+let designation = null;
+// Ce qui se joue à l'écran : la partie seule. La boucle de `hglob dev` met la demande en cours à sa place.
+// `pausable` : la pause a un sens, et son bouton se montre. `restartable` : un geste lance une autre partie.
+// `tap` : un toucher pendant la pause. `afterTicks` : à chaque image, après les ticks.
+const solo = {
+  pausable: () => !!unfinished(),
+  restartable: () => lead.drawing.over,
+  tap: (event) => designation?.tap(event),
+  afterTicks() {
+    if (lead.drawing.over && message.hidden) show('Partie terminée', 'Touchez, cliquez ou appuyez sur Espace pour rejouer.');
+  },
+};
+let mode = solo;
+const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
+
+const call = (op, a = 0, b = 0, handle = lead.handle) => game.hg(op, handle, a, b, settingsAt, settings.length, out, OUT_SIZE);
+
+// Ce que le module écrit en réponse à `op`.
+function ask(op, handle) {
+  const length = Number(call(op, 0, 0, handle));
+  if (!length) throw new Error('réponse du jeu trop grande');
+  return JSON.parse(new TextDecoder().decode(new Uint8Array(game.memory.buffer, out, length)));
+}
+
+function read(playthrough) {
+  const before = playthrough.drawing?.shapes ?? [];
+  const drawing = playthrough.drawing = ask(DRAW, playthrough.handle);
+  const now = performance.now();
+  for (const { object_id, kind } of drawing.effects) {
+    if (kind === 'Flash') playthrough.flashes.set(object_id, now + FLASH);
+    if (kind === 'Shake') playthrough.shakeUntil = now + SHAKE;
+    if (kind === 'Explosion') {
+      // Un objet détruit n'est plus dessiné : il explose là où il était au tick d'avant.
+      const named = (shape) => shape.object_id === object_id;
+      const shape = drawing.shapes.find(named) ?? before.find(named);
+      if (shape) playthrough.explosions.push({ ...shape, until: now + EXPLOSION });
+    }
+  }
+}
+
+// En pause, aucun tick : la partie ne change pas. Elle oublie les touches et le doigt tenus.
+function pause(on) {
+  paused = on;
+  held.clear();
+  target = drag = null;
+  button.textContent = on ? 'Reprendre' : 'Pause';
+  if (!on) designation?.resume();
+}
+
+// Donne l'écran à des parties, et les lit.
+function enter(shown) {
+  playthroughs = shown;
+  lead = reference = shown[0];
+  owed = 0;
+  message.hidden = true;
+  shown.forEach(read);
+  // Peintes aussitôt : le pointeur qui les a fait naître y cherche déjà sa place.
+  draw(performance.now());
+}
+const unfinished = () => playthroughs.find((playthrough) => !playthrough.drawing.over);
+function start(seed) {
+  const handle = call(START, seed);
+  if (!handle) throw new Error('réglages refusés');
+  pause(false);
+  enter([playthroughOf(handle)]);
+}
+const randomSeed = () => Math.floor(Math.random() * 2 ** 31);
+const restart = () => start(randomSeed());
+
+function action() {
+  if (held.size) {
+    let x = 0, y = 0;
+    for (const code of held) { x += KEYS[code][0]; y += KEYS[code][1]; }
+    return [Math.sign(x) * FAR, Math.sign(y) * FAR];
+  }
+  if (!target) return [0, 0];
+  // Toutes reçoivent la même action : le chemin vers la cible depuis la référence.
+  if (reference.drawing.over) reference = unfinished() ?? reference;
+  const { drawing } = reference;
+  const toward = (to, from) => Math.max(-FAR, Math.min(FAR, to - from));
+  return [toward(target.x, drawing.player_x), toward(target.y, drawing.player_y)];
+}
+
+function disc(x, y, radius, color) {
+  context.fillStyle = color;
+  context.beginPath();
+  context.arc(x / ONE, y / ONE, radius / ONE, 0, 2 * Math.PI);
+  context.fill();
+}
+
+// Les parties côte à côte, chacune dans sa colonne.
+function draw(now) {
+  const ratio = devicePixelRatio || 1;
+  const [w, h] = [canvas.clientWidth, canvas.clientHeight];
+  if (canvas.width !== Math.round(w * ratio) || canvas.height !== Math.round(h * ratio)) {
+    canvas.width = Math.round(w * ratio);
+    canvas.height = Math.round(h * ratio);
+  }
+  context.setTransform(ratio, 0, 0, ratio, 0, 0);
+  context.clearRect(0, 0, w, h);
+  playthroughs.forEach((playthrough, at) => paint(playthrough, at * w / playthroughs.length, w / playthroughs.length, h, now));
+}
+
+function paint(playthrough, left, w, h, now) {
+  const { width, height, color } = playthrough.drawing.screen;
+  // Quand le côté du jeu ne loge pas le bouton, le jeu se tient dessous.
+  const band = (w - width * Math.min(w / width, h / height)) / 2 < BUTTON_WIDTH ? BUTTON_HEIGHT : 0;
+  const scale = Math.min(w / width, (h - band) / height);
+  const view = playthrough.view = { scale, left: left + (w - width * scale) / 2, top: Math.max(band, (h - height * scale) / 2) };
+  context.save();
+  // La secousse ne déplace que le dessin : le pointeur garde les coordonnées du jeu.
+  const shake = reducedMotion.matches ? 0 : Math.max(0, playthrough.shakeUntil - now) / SHAKE * SHAKE_SIZE * scale;
+  const jolt = () => (Math.random() * 2 - 1) * shake;
+  context.translate(view.left + jolt(), view.top + jolt());
+  context.scale(scale, scale);
+  context.beginPath();
+  context.rect(0, 0, width, height);
+  context.clip();
+  context.fillStyle = color;
+  context.fill();
+  for (const { object_id, x, y, radius, color } of playthrough.drawing.shapes) {
+    if (playthrough.flashes.get(object_id) > now) {
+      context.globalAlpha = 0.5;
+      disc(x, y, radius * 1.6, '#ffffff');
+      context.globalAlpha = 1;
+      disc(x, y, radius, '#ffffff');
+    } else {
+      disc(x, y, radius, color);
+    }
+  }
+  playthrough.explosions = playthrough.explosions.filter((explosion) => explosion.until > now);
+  for (const { x, y, radius, color, until } of playthrough.explosions) {
+    const remaining = (until - now) / EXPLOSION;
+    context.globalAlpha = remaining;
+    disc(x, y, radius * (3 - 2 * remaining), color);
+    disc(x, y, radius * (2 - remaining), '#ffd27a');
+    context.globalAlpha = 1;
+  }
+  if (playthroughs.length > 1) {
+    context.fillStyle = 'white';
+    context.font = '24px system-ui, sans-serif';
+    context.textAlign = 'center';
+    context.fillText(playthrough.name, width / 2, 32, width);
+  }
+  if (playthrough === lead) designation?.draw();
+  context.restore();
+}
+
+// La partie dont le pointeur survole la colonne.
+const under = (event) => playthroughs[Math.max(0, Math.min(playthroughs.length - 1, Math.floor(event.clientX / canvas.clientWidth * playthroughs.length)))];
+// Le point de l'écran du jeu sous le pointeur, dans la colonne de la partie menée.
+const point = (event) => ({
+  x: Math.round((event.clientX - lead.view.left) / lead.view.scale * ONE),
+  y: Math.round((event.clientY - lead.view.top) / lead.view.scale * ONE),
+});
+
+// La souris mène à elle ; le doigt déplace d'autant qu'il glisse, sans cacher ce qu'il dirige.
+function aim(event) {
+  if (paused) return;
+  if (event.pointerType === 'mouse') {
+    lead = reference = under(event);
+    target = point(event);
+  } else if (drag?.id === event.pointerId) {
+    reference = lead;
+    const at = point(event);
+    target = { x: drag.player.x + at.x - drag.finger.x, y: drag.player.y + at.y - drag.finger.y };
+  }
+}
+addEventListener('pointerdown', (event) => {
+  if (mode.restartable()) restart();
+  if (paused) return mode.tap(event);
+  // Le premier doigt garde la main.
+  if (event.pointerType !== 'mouse' && !drag) {
+    lead = under(event);
+    drag = { id: event.pointerId, finger: point(event), player: { x: lead.drawing.player_x, y: lead.drawing.player_y } };
+  }
+  aim(event);
+});
+addEventListener('pointermove', aim);
+for (const type of ['pointerup', 'pointercancel']) {
+  addEventListener(type, (event) => {
+    if (drag?.id === event.pointerId) target = drag = null;
+  });
+}
+// Un champ de texte garde son menu, pour coller, et ses touches.
+const typing = (event) => event.target instanceof HTMLInputElement;
+addEventListener('contextmenu', (event) => { if (!typing(event)) event.preventDefault(); });
+addEventListener('keydown', (event) => {
+  if (typing(event)) return;
+  if (mode.restartable() && !event.repeat && (event.code === 'Space' || event.code === 'Enter')) restart();
+  if (event.ctrlKey || event.metaKey || event.altKey) return;
+  if ((event.code === 'KeyP' || event.code === 'Escape') && !event.repeat && mode.pausable()) pause(!paused);
+  if (!KEYS[event.code]) return;
+  event.preventDefault();
+  held.add(event.code);
+  target = drag = null;
+});
+addEventListener('keyup', (event) => held.delete(event.code));
+addEventListener('blur', () => held.clear());
+// La partie attend qu'on la reprenne : revenir sur la page ne suffit pas.
+document.addEventListener('visibilitychange', () => { if (document.hidden && mode.pausable()) pause(true); });
+// À l'appui : un navigateur ne donne pas de `click` à un second doigt, quand le premier dirige.
+button.addEventListener('pointerdown', (event) => {
+  event.stopPropagation();
+  pause(!paused);
+});
+// `detail` vaut 0 quand le clavier active le bouton, sans appui.
+button.addEventListener('click', (event) => { if (!event.detail) pause(!paused); });
+
+// `?seed=N` rejoue la première partie de la graine N.
+const asked = Number.parseInt(new URLSearchParams(location.search).get('seed'), 10);
+start(asked >= 0 && asked < 2 ** 31 ? asked : randomSeed());
+if (document.hidden) pause(true);
+
+let last = performance.now();
+requestAnimationFrame(function loop(now) {
+  const tick = 1000 / lead.drawing.ticks_per_second;
+  owed = paused ? 0 : Math.min(owed + now - last, MAX_TICKS_PER_FRAME * tick);
+  last = now;
+  while (owed >= tick && unfinished()) {
+    const [x, y] = action();
+    for (const playthrough of playthroughs) {
+      // Relire une partie finie rejouerait les effets de son dernier tick.
+      if (playthrough.drawing.over) continue;
+      call(STEP, x, y, playthrough.handle);
+      read(playthrough);
+    }
+    owed -= tick;
+  }
+  button.hidden = !mode.pausable();
+  draw(performance.now());
+  mode.afterTicks();
+  requestAnimationFrame(loop);
+});
+</script>
+"#
+
+/// Sous `hglob dev` seulement, à la fin du script de la page : la partie en cours reçoit les nouveaux réglages.
+pub const DEV_APPLY: str = r#"
+// L'opération `WEB_SETTINGS` de `sim.web`.
+const SETTINGS = 4;
+window.applySettings = (text) => {
+  // Pendant une demande, le changement attend la reprise de la partie.
+  if (mode !== solo) return;
+  copySettings(new TextEncoder().encode(text));
+  // Le tick suivant relit le dessin : le relire ici rejouerait les effets du dernier.
+  call(SETTINGS);
+  designation?.refresh();
+};
+if (window.news) window.applySettings(window.news.settings_text);
+"#
+
+/// Sous `hglob dev` seulement : un script à part, qui marche même quand le jeu ne démarre pas.
+/// Il recharge la page après un relancement et montre le refus des réglages. `LAUNCH` nomme le lancement.
+pub const DEV_NEWS: str = r#"<script type="module">
+const banner = document.body.appendChild(document.createElement('pre'));
+banner.setAttribute('role', 'alert');
+banner.hidden = true;
+banner.style.cssText = 'position: fixed; top: 0; left: 0; right: 0; margin: 0; padding: 1em 8em 1em 1em; white-space: pre-wrap; z-index: 1; '
+  + 'background: #ffd7d7; color: #5c0000; font: 1rem system-ui, sans-serif; pointer-events: none;';
+new EventSource('nouvelles').onmessage = (event) => {
+  const news = JSON.parse(event.data);
+  if (news.launch !== 'LAUNCH') return location.reload();
+  banner.hidden = !news.error;
+  banner.textContent = news.error ? 'Réglages refusés, la partie garde les précédents :\n' + news.error : '';
+  window.news = news;
+  window.applySettings?.(news.settings_text);
+};
+</script>
+"#
+
+// Dans une partie en pause, toucher un objet le marque et montre son nom et ses réglages, sans les modifier.
+pub const DEV_DESIGNATION: str = r#"
+// L’opération `WEB_OBJECTS` de `sim.web`.
+const OBJECTS = 5;
+// La marge autour d'un objet, en points d'écran : un doigt vise moins bien qu'une souris.
+const MOUSE_SLACK = 6, FINGER_SLACK = 22;
+// En deçà, en points d'écran, c'est toucher encore au même endroit.
+const SAME_SPOT = 8;
+const panel = document.body.appendChild(document.createElement('aside'));
+panel.setAttribute('aria-live', 'polite');
+// Les touchers la traversent : un objet caché dessous reste à portée.
+panel.style.cssText = 'position: fixed; left: .5em; right: .5em; margin: auto; width: fit-content; padding: .5em 1em; pointer-events: none;'
+  + 'border-radius: .5em; background: rgba(0, 0, 0, .8); color: white; font: 1rem system-ui, sans-serif; white-space: pre-line;';
+panel.hidden = true;
+let designated = null;
+let tapped = null;
+
+// Écrit dans le panneau l'objet désigné, tel que la partie le donne maintenant.
+function describe(id) {
+  designated = ask(OBJECTS).find((object) => object.object_id === id) ?? null;
+  panel.hidden = !designated;
+  designation.changed?.(designated);
+  if (!designated) return;
+  panel.textContent = [designated.name, ...designated.settings.map((setting) => setting.path + ' = ' + setting.value)].join('\n');
+}
+
+designation = {
+  tap(event) {
+    const at = point(event);
+    const slack = (event.pointerType === 'mouse' ? MOUSE_SLACK : FINGER_SLACK) / lead.view.scale * ONE;
+    const gap = (shape) => Math.max(0, Math.hypot(shape.x - at.x, shape.y - at.y) - shape.radius);
+    // Sous le pointeur d'abord, le plus petit en tête ; puis les voisins, le plus proche en tête.
+    // Un objet encore hors de l'écran ne se voit pas.
+    const { width, height } = lead.drawing.screen;
+    const seen = (shape) => shape.x + shape.radius > 0 && shape.x - shape.radius < width * ONE
+      && shape.y + shape.radius > 0 && shape.y - shape.radius < height * ONE;
+    const near = lead.drawing.shapes.filter((shape) => seen(shape) && gap(shape) <= slack).sort((a, b) => gap(a) - gap(b) || a.radius - b.radius);
+    // Toucher encore au même endroit passe au suivant : un objet entièrement recouvert se désigne aussi.
+    const again = tapped && Math.hypot(event.clientX - tapped.clientX, event.clientY - tapped.clientY) <= SAME_SPOT;
+    const next = again ? near.findIndex((shape) => shape.object_id === designated?.object_id) + 1 : 0;
+    const shape = near[next % near.length];
+    tapped = event;
+    if (!shape) {
+      designated = null;
+      panel.hidden = true;
+      designation.changed?.(null);
+      return;
+    }
+    describe(shape.object_id);
+    // Le panneau se tient dans la moitié que l'objet laisse libre.
+    const low = shape.y / ONE > lead.drawing.screen.height / 2;
+    panel.style.top = low ? '4em' : 'auto';
+    // En bas, au-dessus de la demande à écrire.
+    panel.style.bottom = low ? 'auto' : '6em';
+  },
+  draw() {
+    const shape = designated && lead.drawing.shapes.find((each) => each.object_id === designated.object_id);
+    if (!shape) return;
+    context.strokeStyle = 'white';
+    context.lineWidth = 2 / lead.view.scale;
+    context.beginPath();
+    context.arc(shape.x / ONE, shape.y / ONE, shape.radius / ONE + 5 / lead.view.scale, 0, 2 * Math.PI);
+    context.stroke();
+  },
+  // Les réglages ont changé pendant la pause.
+  refresh() {
+    if (designated) describe(designated.object_id);
+  },
+  resume() {
+    designated = tapped = null;
+    panel.hidden = true;
+    designation.changed?.(null);
+  },
+};
+"#
+
+/// Sous `hglob dev` seulement : la boucle.
+pub const DEV_LOOP: str = r#"
+// Les opérations de `sim.web` pour la boucle.
+const REPLAY = 6, HISTORY = 8, MOMENT = 9, VERSION = 10, DROP = 11, DROP_MOMENT = 12;
+// Entre deux nouvelles de la demande, et avant qu'une version finie reparte.
+const POLL = 500, RESTART_DELAY = 1000;
+// Le lancement de `hglob dev` que nomment les adresses d'une demande.
+const of = (id, deed = '') => 'demandes/' + id + deed + '?LAUNCH';
+// La demande en cours : la partie attend son choix, et seules les versions se jouent.
+let request = null;
+
+const box = document.body.appendChild(document.createElement('form'));
+document.head.appendChild(document.createElement('style')).textContent = 'form { position: fixed; left: .5em; right: .5em;'
+  + 'bottom: .5em; margin: auto; max-width: 30em; z-index: 2; display: flex; flex-wrap: wrap; gap: .5em; justify-content: center; align-items: center;'
+  + 'padding: .5em; border-radius: .5em; background: rgba(0, 0, 0, .85); color: white; font: 1rem system-ui, sans-serif; } form[hidden] { display: none; }'
+  // Couché, la hauteur manque : la boîte s’élargit pour tenir en moins de rangées.
+  + '@media (orientation: landscape) { form { max-width: none; } }';
+box.hidden = true;
+// Ses touchers ne mènent ni ne désignent rien.
+box.addEventListener('pointerdown', (event) => event.stopPropagation());
+// La boîte paraît sous un doigt encore posé : son lever ne doit pas y cliquer.
+canvas.addEventListener('touchend', (event) => event.preventDefault());
+const field = document.createElement('input');
+field.setAttribute('aria-label', 'Ce qui ne va pas');
+field.placeholder = 'Qu’est-ce qui ne va pas ?';
+field.style.cssText = 'flex: 1; min-width: 8em; min-height: 44px; font: inherit; user-select: text; -webkit-user-select: text; touch-action: pan-x;';
+const status = document.createElement('p');
+status.setAttribute('role', 'status');
+status.style.cssText = 'flex-basis: 100%; margin: 0; text-align: center; white-space: pre-wrap;';
+function control(label, act, type = 'button') {
+  const made = Object.assign(document.createElement('button'), { type, textContent: label });
+  // Lâcher le bouton : Espace ne doit pas le presser à nouveau en jouant.
+  made.addEventListener('click', () => { made.blur(); act?.(); });
+  return made;
+}
+const sendButton = control('Envoyer', null, 'submit');
+const abandonButton = control('Abandonner', abandon);
+function lay(...parts) {
+  box.replaceChildren(...parts);
+  box.hidden = false;
+}
+
+// La boîte se tient au-dessus du clavier à l'écran, et le jeu au-dessus d'elle : elle n'en cache rien.
+function fitAboveKeyboard() {
+  const lift = Math.max(0, document.documentElement.clientHeight - visualViewport.offsetTop - visualViewport.height);
+  box.style.bottom = 'calc(.5em + ' + lift + 'px)';
+  canvas.style.height = box.offsetHeight ? 'calc(100% - ' + (box.offsetHeight + 16 + lift) + 'px)' : '';
+}
+new ResizeObserver(fitAboveKeyboard).observe(box);
+visualViewport.addEventListener('resize', fitAboveKeyboard);
+visualViewport.addEventListener('scroll', fitAboveKeyboard);
+
+// L'objet que la demande désigne.
+let object = null;
+designation.changed = (found) => {
+  if (request) return;
+  object = found;
+  if (!found) box.hidden = true;
+  else if (box.hidden) lay(field, sendButton);
+};
+
+// Ce que le module écrit en réponse à `op`, même plus long que `out`.
+function whole(op, a = 0) {
+  const { handle } = lead;
+  const length = Number(call(op, a));
+  const size = Math.max(length, OUT_SIZE);
+  const at = length > OUT_SIZE ? game.blood_alloc(size, 16) >>> 0 : out;
+  if (at !== out) game.hg(op, handle, a, 0, settingsAt, settings.length, at, size);
+  const text = new TextDecoder().decode(new Uint8Array(game.memory.buffer, at, length));
+  if (at !== out) game.blood_free(at, size);
+  return text;
+}
+const drop = (which, op = DROP) => { if (which) game.hg(op, which, 0, 0, settingsAt, settings.length, out, 0); };
+const post = (path, body) => fetch(path, { method: 'POST', body });
+// Insiste tant que le réseau manque : sinon un agent recevrait une demande abandonnée.
+const forget = (id) => post(of(id, '/abandon')).catch(() => setTimeout(() => forget(id), POLL));
+
+box.addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const phrase = field.value.trim();
+  if (request || !object || !phrase) return;
+  // Composé en texte : la page ne relit pas ce que le module a écrit.
+  const body = '{"phrase":' + JSON.stringify(phrase) + ',"object":' + JSON.stringify(object)
+    + ',"history":' + whole(HISTORY, object.object_id) + ',"replay":' + whole(REPLAY) + '}';
+  const mine = request = mode = { live: lead.handle, settings, playing: false,
+    pausable: () => mine.playing, restartable: () => false, tap() {}, afterTicks() {} };
+  designation.resume();
+  status.textContent = 'Envoi de la demande…';
+  lay(status, abandonButton);
+  field.blur();
+  let answer;
+  try {
+    const response = await post('demandes', body);
+    answer = await response.json();
+    if (!response.ok) throw new Error(answer.error.message);
+  } catch (failure) {
+    if (request === mine) status.textContent = 'La demande n’est pas partie : ' + failure.message;
+    return;
+  }
+  // Abandonnée avant d'arriver.
+  if (request !== mine) return forget(answer.id);
+  mine.id = answer.id;
+  follow(mine);
+});
+
+// Dit où en est la demande, jusqu'à l'arrivée des versions.
+async function follow(mine) {
+  while (request === mine) {
+    try {
+      const response = await fetch(of(mine.id));
+      const standing = await response.json();
+      if (request !== mine) return;
+      if (!response.ok) throw new Error(standing.error.message);
+      if (standing.state === 'Closed') return finish();
+      if (standing.versions.length) return offer(mine, standing.versions);
+      status.textContent = standing.state === 'Delivered' ? 'Un agent a reçu la demande.'
+        : standing.listening ? 'Un agent écoute : la demande va lui parvenir.'
+        : 'Aucun agent n’est à l’écoute : la demande est gardée pour le premier qui écoute.';
+    } catch {
+      if (request === mine) status.textContent = '`hglob dev` ne répond pas.';
+    }
+    await new Promise((done) => setTimeout(done, POLL));
+  }
+}
+
+// Sur téléphone, une seule version d'abord : à côté d'une autre, on n'y voit rien.
+const phone = matchMedia('(pointer: coarse) and (max-width: 599px), (pointer: coarse) and (max-height: 599px)');
+// Les versions à l'écran : la partie en cours, seule avant elles, n'a pas de numéro de version.
+const shownVersions = () => playthroughs.filter((playthrough) => playthrough.index !== undefined);
+// La partie d'une version, depuis le moment.
+function version(mine, index) {
+  const { name, settings: text } = mine.versions[index];
+  copySettings(new TextEncoder().encode(text));
+  return { ...playthroughOf(call(VERSION, 0, 0, mine.moment), name), index };
+}
+// Chaque version finie repart après un délai.
+function restartEndedVersions(mine) {
+  for (const playthrough of playthroughs) {
+    if (playthrough.drawing.over) playthrough.restart ??= setTimeout(() => { if (request === mine) restartVersion(mine, playthrough); }, RESTART_DELAY);
+  }
+}
+// Une version finie repart du moment, sans arrêter les autres ni reprendre une pause.
+function restartVersion(mine, ended) {
+  const at = playthroughs.indexOf(ended);
+  drop(ended.handle);
+  playthroughs[at] = version(mine, ended.index);
+  read(playthroughs[at]);
+  if (lead === ended) lead = playthroughs[at];
+  if (reference === ended) reference = playthroughs[at];
+}
+
+function offer(mine, versions) {
+  mine.moment = call(MOMENT, 0, 0, mine.live);
+  mine.versions = versions;
+  mine.afterTicks = () => restartEndedVersions(mine);
+  // La première attend qu'on la lance.
+  play(mine, phone.matches ? 0 : null, false);
+}
+
+// Joue depuis le moment la version `only`, ou toutes à la fois si `only` est `null`.
+function play(mine, only, running) {
+  if (mine.keeping) return;
+  for (const playthrough of shownVersions()) {
+    clearTimeout(playthrough.restart);
+    drop(playthrough.handle);
+  }
+  const shown = (only === null ? mine.versions.map((_, index) => index) : [only]).map((index) => version(mine, index));
+  mine.playing = true;
+  status.textContent = '';
+  // Une page cachée attend son retour.
+  pause(!running || document.hidden);
+  enter(shown);
+  const tab = (label, which) => {
+    const made = control(label, () => play(mine, which, true));
+    made.setAttribute('aria-pressed', which === only);
+    if (which === only) made.style.background = '#555';
+    return made;
+  };
+  const keeps = only === null
+    ? mine.versions.map(({ name }, index) => control('Garder ' + name, () => keep(mine, index)))
+    : [control('Garder', () => keep(mine, only))];
+  lay(tab('Toutes', null), ...mine.versions.map(({ name }, index) => tab(name, index)),
+    control('Rejouer', () => play(mine, only, true)), ...keeps, abandonButton, status);
+}
+
+async function keep(mine, index) {
+  if (mine.keeping) return;
+  mine.keeping = true;
+  // Le fichier s'écrit peut-être déjà : abandonner attend la réponse.
+  abandonButton.disabled = true;
+  shownVersions().forEach((playthrough) => clearTimeout(playthrough.restart));
+  pause(true);
+  try {
+    const response = await post(of(mine.id, '/choix'), String(index));
+    const news = await response.json();
+    if (request !== mine) return;
+    if (!response.ok) throw new Error(news.error.message);
+    // Le fichier porte maintenant la version : ses réglages arrivent avec la réponse.
+    window.news = news;
+    finish(playthroughs.find((playthrough) => playthrough.index === index));
+  } catch (failure) {
+    if (request !== mine) return;
+    mine.keeping = abandonButton.disabled = false;
+    shownVersions().forEach((playthrough) => { playthrough.restart = undefined; });
+    status.textContent = 'Version non gardée : ' + failure.message;
+  }
+}
+
+// La partie reprend : avec la version gardée `kept`, ou là où elle s'était arrêtée, avec les mêmes réglages.
+function finish(kept) {
+  const mine = request;
+  request = null;
+  mode = solo;
+  box.hidden = true;
+  field.value = '';
+  abandonButton.disabled = false;
+  drop(mine.moment, DROP_MOMENT);
+  const shown = shownVersions();
+  for (const playthrough of shown) {
+    clearTimeout(playthrough.restart);
+    if (playthrough !== kept) drop(playthrough.handle);
+  }
+  if (kept) {
+    drop(mine.live);
+    // Gardée, elle n'est plus une version : la demande suivante ne doit pas la libérer.
+    delete kept.index;
+    playthroughs = [lead = reference = kept];
+    pause(false);
+  } else {
+    copySettings(mine.settings);
+    pause(false);
+    // Abandonnée avant les versions, la partie est restée à l'écran.
+    if (shown.length) enter([playthroughOf(mine.live)]);
+  }
+  // Ce que le fichier a changé pendant la demande s'applique maintenant.
+  if (window.news) window.applySettings(window.news.settings_text);
+  if (document.hidden) pause(true);
+}
+
+function abandon() {
+  if (request.id) forget(request.id);
+  finish();
+}
+// Un onglet fermé ne laisse pas sa demande à un agent.
+addEventListener('pagehide', (event) => { if (!event.persisted && request?.id) navigator.sendBeacon(of(request.id, '/abandon')); });
+"#

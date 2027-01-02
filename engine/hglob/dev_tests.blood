@@ -1,0 +1,116 @@
+namespace hglob
+
+/// Un dossier à soi : les droits d'un fichier ne se changent que sur un vrai disque.
+priv fn scratch(name: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random } {
+    let base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let tag: Vec<u8> = std.sys.Random.bytes(8) catch { std.os.Errno { .. } => [] }
+    let dir = std.path.join(base, "hglob-test-$name-${std.enc.hex_str(tag)}")
+    std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => assert false }
+    dir
+}
+
+priv fn config_text(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => "illisible"
+        std.Malformed { .. } => "illisible"
+    }
+}
+
+test "the first launch writes a closed configuration with a secret, and the next ones keep it" {
+    provide { std.sys.Host } {
+        let dir = scratch("first")
+        let path = std.path.join(dir, "hglob/config.toml")
+        let .Ok(first) = load_config(path, true) else { assert false; return }
+        assert !first.open && first.port == DEFAULT_PORT && first.secret.len() == 32
+        let .Ok(again) = load_config(path, true) else { assert false; return }
+        assert again.secret == first.secret
+        std.sys.Fs.remove_tree(dir) catch { std.sys.IoError { .. } => assert false }
+    }
+}
+
+test "an erased secret is drawn again, and the rest of the file stays as the human wrote it" {
+    provide { std.sys.Host } {
+        let dir = scratch("erased")
+        let path = std.path.join(dir, "config.toml")
+        for erased in ["secret = \"\"\n", ""] {
+            let written = "# chez moi\nreseaux = true # aussi le VPN\nport = 9000\n$erased"
+            std.sys.Fs.write(path, std.bytes.of_str(written)) catch { _ => assert false }
+            let .Ok(config) = load_config(path, true) else { assert false; return }
+            assert config.open && config.port == 9000 && config.secret.len() == 32
+            let text = config_text(path)
+            assert text.contains("# chez moi") && text.contains("reseaux = true # aussi le VPN") && text.contains(config.secret)
+        }
+        std.sys.Fs.remove_tree(dir) catch { std.sys.IoError { .. } => assert false }
+    }
+}
+
+test "a configuration hglob cannot read as meant is an error that names the file" {
+    provide { std.sys.Host } {
+        let dir = scratch("bad")
+        let path = std.path.join(dir, "config.toml")
+        let bad = ["port = 0", "port = \"80\"", "port = 70000", "reseaux = 1", "resaux = true", "secret = \"abc\"",
+            "secret = \"aaaaaaaaaaaaaaaaaaaa/b\"", "port ="]
+        for text in bad {
+            std.sys.Fs.write(path, std.bytes.of_str(text)) catch { _ => assert false }
+            let .Err(reply) = load_config(path, true) else { assert false; return }
+            assert reply.out.contains("\"code\":\"invalid_config\"") && reply.out.contains("config.toml")
+            assert config_text(path) == text
+        }
+        std.sys.Fs.remove_tree(dir) catch { std.sys.IoError { .. } => assert false }
+    }
+}
+
+test "every request without the secret is refused, and the link serves the game" {
+    let news = News { launch: "l1", settings_text: "vie = 3\n", error: .None }
+    let watched = std.sync.Mutex.new(DevState { seen: "", news, requests: Requests.new("l1") })
+    defer drop_watched(move watched)
+    let files = Files { secret: "s3cr3t-s3cr3t-s3cr3t", launch: "l1", wasm: [0u8, 97u8] }
+    provide { std.sys.Host } {
+    provide { std.sys.Random.Fixed, http.SseHub.Memory(http.SseHubConfig {}), DevServer(files, "jeu", "jeu/programme", watched) } {
+        // L'agent et la page passent aussi par le secret, corps compris.
+        assert http.call_exchange(http.TestReq.post("/attente")).status == 403
+        assert http.call_exchange(http.TestReq.post("/s3cr3t-s3cr3t-s3cr3t/attente")).status == 200
+        assert http.call_exchange(http.TestReq.post("/s3cr3t-s3cr3t-s3cr3t/demandes")).status == 400
+        assert http.call_exchange(http.TestReq.get("/s3cr3t-s3cr3t-s3cr3t/demandes/1?l0")).body_text()?.contains("autre lancement")
+        assert http.call_exchange(http.TestReq.get("/s3cr3t-s3cr3t-s3cr3t/demandes/1?l1")).body_text()?.contains("demande inconnue")
+        for target in ["/", "/jeu.wasm", "/reglages.toml", "/nouvelles", "/s3cr3t-s3cr3t-s3cr3t", "/s3cr3t-s3cr3t-s3cr3T/",
+            "/autre/s3cr3t-s3cr3t-s3cr3t/", "/?secret=s3cr3t-s3cr3t-s3cr3t"] {
+            assert http.call_exchange(http.TestReq.get(target)).status == 403
+        }
+        assert http.call_exchange(http.TestReq.post("/reglages.toml")).status == 403
+        for target in ["/s3cr3t-s3cr3t-s3cr3t/", "/s3cr3t-s3cr3t-s3cr3t/?seed=1", "/s3cr3t-s3cr3t-s3cr3t/jeu.wasm",
+            "/s3cr3t-s3cr3t-s3cr3t/reglages.toml", "/s3cr3t-s3cr3t-s3cr3t/nouvelles"] {
+            assert http.call_exchange(http.TestReq.get(target)).status == 200
+        }
+        assert http.call_exchange(http.TestReq.get("/s3cr3t-s3cr3t-s3cr3t/ailleurs")).status == 404
+    } catch { std.sys.IoError { .. } => assert false, std.Malformed { .. } => assert false }
+    }
+}
+
+priv fn refuses_bad(text: str) -> Result<(), str> { if text == "bad" { .Err("vie : valeur refusée") } else { .Ok(()) } }
+
+test "a refused or unreadable settings file keeps the last valid settings until it is fixed" {
+    let watched = DevState { seen: "ok:a", requests: Requests.new("l1"), news: News { launch: "l1", settings_text: "a", error: .None } }
+    assert !refresh(mut watched, .Ok("a"), refuses_bad)
+    assert refresh(mut watched, .Ok("bad"), refuses_bad)
+    assert watched.news.settings_text == "a" && watched.news.error == (.Some("vie : valeur refusée"))
+    assert !refresh(mut watched, .Ok("bad"), refuses_bad)
+    assert refresh(mut watched, .Err("fichier absent"), refuses_bad)
+    assert watched.news.settings_text == "a" && watched.news.error == (.Some("fichier absent"))
+    assert refresh(mut watched, .Ok("b"), refuses_bad)
+    assert watched.news.settings_text == "b" && watched.news.error.is_none()
+}
+
+test "settings adopted from a kept version are not read again" {
+    let state = dev_state("l1", "a")
+    adopt(mut state, "b")
+    assert !refresh(mut state, .Ok("b"), refuses_bad) && state.news.settings_text == "b"
+}
+
+test "an open machine gives one link per address, a closed one only its own" {
+    let shown = "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever\n2: eth0    inet 192.168.1.39/24 brd 192.168.1.255 scope global eth0\n5: wg0    inet 10.8.0.2 peer 10.8.0.1/32 scope global wg0\n"
+    let open = Config { open: true, port: 7878, secret: "abc" }
+    assert links(open, addresses(shown)) == ["http://127.0.0.1:7878/abc/", "http://192.168.1.39:7878/abc/", "http://10.8.0.2:7878/abc/"]
+    let closed = Config { open: false, port: 80, secret: "abc" }
+    assert links(closed, ["127.0.0.1"].to_vec()) == ["http://127.0.0.1:80/abc/"]
+}

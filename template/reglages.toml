@@ -1,0 +1,8 @@
+# Les réglages de votre jeu. Les distances sont en points d'un écran de 360 sur 640.
+# Chaque réglage est déclaré, avec ses bornes, dans `settings` de game.blood.
+
+[pion]
+vitesse = 5.0  # points par tick, de 0.5 à 20
+
+[cible]
+nombre = 10    # cibles à ramasser avant la fin de la partie, de 1 à 1000

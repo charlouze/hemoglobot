@@ -1,0 +1,6 @@
+Package {
+    name: "hglob"
+    entry: "hglob.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [Dep { name: "sim" }, Dep { name: "page" }, Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }, Dep { name: "toml", source: .Blood }, Dep { name: "tls", source: .Blood, caps: [.Fs] }]
+}

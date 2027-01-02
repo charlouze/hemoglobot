@@ -1,0 +1,398 @@
+/// `hglob dev` : le serveur qui sert le jeu en création, sur cette machine ou sur tous ses réseaux.
+namespace hglob
+
+priv const DEFAULT_PORT: u16 = 7878
+/// Le plus court secret qu'on accepte d'un humain ; celui qu'on tire en a 32.
+priv const SECRET_MIN: u64 = 20
+/// Le plus gros corps qu'on accepte : une demande porte le replay entier de sa partie.
+priv const BODY_LIMIT: u64 = 33554432
+
+/// La configuration de la machine, hors des dépôts.
+priv struct Config {
+    open: bool
+    port: u16
+    secret: str
+}
+
+priv fn new_config() -> str {
+    "# Configuration de hglob sur cette machine, pour tous ses jeux.\n\n# true : `hglob dev` est joignable par tous les réseaux de la machine, VPN compris.\nreseaux = false\nport = $DEFAULT_PORT\n# Le secret que portent les liens. Effacez-le pour en tirer un autre.\nsecret = \"\"\n"
+}
+
+priv fn config_path() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(base) {
+        if !base.is_empty() { return .Some(std.path.join(base, "hglob/config.toml")) }
+    }
+    let .Some(home) = std.sys.Env.var("HOME") else { return .None }
+    .Some(std.path.join(home, ".config/hglob/config.toml"))
+}
+
+/// Des caractères qu'une adresse garde tels quels.
+priv fn secret_chars(secret: str) -> bool {
+    for i in 0..secret.len() {
+        let c = secret.byte(i)
+        let kept = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+        if !kept { return false }
+    }
+    true
+}
+
+/// Lit la configuration, la crée si elle manque et y écrit un secret si elle n'en a pas.
+priv fn load_config(path: str, json: bool) -> Result<Config, sim.Reply> needs { std.sys.Fs, std.sys.Random } {
+    let unreadable = sim.error_reply("invalid_config", "impossible de lire ou d'écrire la configuration : $path", json)
+    let exists = std.sys.Fs.exists(path) catch { _ => return .Err(unreadable) }
+    // Le fichier porte le secret : on le ferme aux autres comptes avant de le lire ou d'y écrire.
+    if exists { restrict(path, 0o600u32) catch { std.sys.IoError { .. } => return .Err(unreadable) } }
+    let text = if exists { std.sys.Fs.read_text(path) catch { _ => return .Err(unreadable) } } else { new_config() }
+    let table = match try toml.parse(text) {
+        .Ok(table) => table
+        .Err(_) => return .Err(sim.error_reply("invalid_config", "TOML mal écrit dans $path", json))
+    }
+    let config = Config { open: false, port: DEFAULT_PORT, secret: "" }
+    let .Some(entries) = if table is toml.Value.Table { entries } { .Some(entries.clone()) } else { .None } else { return .Err(unreadable) }
+    for entry in entries {
+        let key = entry.key.clone()
+        let value = entry.value.clone()
+        let valid = match key {
+            "reseaux" => if value is toml.Value.Bool { v } { config.open = v; true } else { false }
+            "port" => if value is toml.Value.Int { v } {
+                if v >= 1 && v <= 65535 { config.port = v.to_u64().to_u16(); true } else { false }
+            } else { false }
+            "secret" => if value is toml.Value.Str { v } {
+                config.secret = v.clone()
+                config.secret.is_empty() || (config.secret.len() >= SECRET_MIN && secret_chars(config.secret))
+            } else { false }
+            _ => false
+        }
+        if !valid {
+            return .Err(sim.error_reply("invalid_config", "`$key` refusé dans $path : attendu `reseaux` (true ou false), `port` (1 à 65535) ou `secret` (au moins $SECRET_MIN lettres, chiffres, - ou _)", json))
+        }
+    }
+    if config.secret.is_empty() {
+        config.secret = std.enc.hex_str(std.sys.Random.bytes(16) catch { _ => return .Err(unreadable) })
+        let written = toml.set_value(text, "secret", "\"${config.secret}\"") catch { _ => return .Err(unreadable) }
+        write_config(path, written) catch { std.sys.IoError { .. } => return .Err(unreadable) }
+    }
+    .Ok(config)
+}
+
+priv fn write_config(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    // Un chemin sans dossier parent n'en a aucun à créer.
+    match try std.path.parent(path) {
+        .Ok(dir) => std.sys.Fs.make_dir_all(dir)?
+        .Err(_) => ()
+    }
+    write_mode(path, text, 0o600u32)?
+}
+
+/// Ce que `hglob dev` sert, sous le secret.
+priv struct Files {
+    secret: str
+    /// Tiré à chaque lancement : une page servie par un autre se recharge.
+    launch: str
+    wasm: Vec<u8>
+}
+
+/// Ce que `hglob dev` pousse aux pages ouvertes.
+@derive(std.Json)
+priv struct News {
+    launch: str
+    /// Le texte des derniers réglages valides.
+    settings_text: str
+    /// Pourquoi le fichier actuel est refusé.
+    error: Option<str>
+}
+
+/// Tout ce que le serveur garde derrière son verrou.
+priv struct DevState {
+    /// Ce que la dernière lecture du fichier a donné.
+    seen: str
+    news: News
+    requests: Requests
+}
+
+/// Le verrou est linéaire : à consommer sur toutes les sorties.
+priv fn drop_watched(move watched: std.sync.Mutex<DevState>) { let _ = std.sync.Mutex.into_inner(move watched) }
+
+priv const NEWS_TOPIC: str = "nouvelles"
+
+priv fn seen_ok(text: str) -> str { "ok:$text" }
+
+/// Les nouvelles de réglages valides.
+priv fn valid_news(launch: str, settings_text: str) -> News { News { launch: launch.clone(), settings_text: settings_text.clone(), error: .None } }
+
+/// `text`, valide, devient les réglages en cours : le fichier qui le porte n'est plus à relire.
+priv fn adopt(mut state: DevState, text: str) {
+    let launch = state.news.launch.clone()
+    state.seen = seen_ok(text)
+    state.news = valid_news(launch, text)
+}
+
+priv fn dev_state(launch: str, settings_text: str) -> DevState {
+    let state = DevState { seen: "", news: valid_news(launch, ""), requests: Requests.new(launch) }
+    adopt(mut state, settings_text)
+    state
+}
+
+/// Met `news` à jour après une lecture du fichier, et dit si elle a changé quelque chose.
+/// `read` et `check` échouent avec le message à montrer ; `check` n'est appelé que sur un texte nouveau.
+priv fn refresh(mut watched: DevState, read: Result<str, str>, check: |str| -> Result<(), str>) -> bool {
+    let seen = match read {
+        .Ok(text) => seen_ok(text)
+        .Err(message) => "err:$message"
+    }
+    if seen == watched.seen { return false }
+    watched.seen = seen
+    let checked: Result<str, str> = match read {
+        .Ok(text) => match check(text) {
+            .Ok(_) => .Ok(text.clone())
+            .Err(message) => .Err(message.clone())
+        }
+        .Err(message) => .Err(message.clone())
+    }
+    match checked {
+        .Ok(text) => adopt(mut watched, text)
+        .Err(message) => watched.news.error = .Some(message.clone())
+    }
+    true
+}
+
+@derive(std.Json)
+priv struct Refusal {
+    error: sim.Failure
+}
+
+/// Le message d'une réponse d'échec en JSON.
+priv fn message_of(reply: sim.Reply) -> str {
+    try { std.json.decode<Refusal>(reply.out)?.error.message.clone() } catch { std.json.Bad { .. } => reply.out.clone() }
+}
+
+/// La réponse de l'agent, contrôlée par le programme du jeu sur les réglages `settings_text`.
+priv fn check_versions(binary: str, settings_text: str, text: str) -> Result<Vec<sim.Version>, sim.Reply> needs { std.sys.Process } {
+    // Elle passe en argument au programme du jeu, comme les réglages.
+    if text.len() > ARGUMENT_LIMIT {
+        return .Err(sim.error_reply("invalid_versions", "réponse de plus de $ARGUMENT_LIMIT octets", true))
+    }
+    let args = ["--settings", settings_text.clone(), "--versions", text.clone(), "--json"].to_vec()
+    let reply = launch_game(binary, args, .None, true)
+    if reply.code != 0 { return .Err(reply) }
+    .Ok(std.json.decode<Vec<sim.Version>>(reply.out) catch {
+        std.json.Bad { .. } => return .Err(sim.error_reply("game_crashed", "réponse illisible du jeu", true))
+    })
+}
+
+/// Écrit les réglages de la version gardée dans le fichier, s'il reste valide, et rend son nouveau texte.
+priv fn keep_version(dir: str, binary: str, version: sim.Version) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+    let text = match read_settings_file(dir, true) {
+        .Ok(text) => text
+        .Err(reply) => return .Err(message_of(reply))
+    }
+    let changed = match sim.write_settings(text, version.settings) {
+        .Ok(changed) => changed.clone()
+        .Err(failure) => return .Err(failure.message.clone())
+    }
+    if check_settings(binary, changed, true) is .Err(reply) { return .Err(message_of(reply)) }
+    let path = std.path.join(dir, SETTINGS_FILE)
+    std.sys.write_text(path, changed) catch { std.sys.IoError { .. } => return .Err("impossible d'écrire $path") }
+    .Ok(changed)
+}
+
+/// Le secret est le premier segment du chemin : les adresses relatives de la page le gardent.
+priv layer DevServer(files: Files, dir: str, binary: str, watched: view std.sync.Mutex<DevState>): http.Exchange needs { http.SseHub, std.sys.Fs, std.sys.Process } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {}
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let path = req.path()
+        let prefix = std.bytes.of_str("/${files.secret}/")
+        if path.len() < prefix.len() || !std.crypto.ct_eq(path[0..prefix.len()], prefix.view_of()) {
+            return .Reply(http.Response.text(403, "Accès refusé : ouvrez le lien que donne `hglob dev`."))
+        }
+        let file = std.text.from_utf8_slice(path[prefix.len()..path.len()]) catch { std.Malformed { .. } => return .Reply(http.Response.status(404)) }
+        if routed(file) {
+            let method = if req.method() == http.Method.Post { "POST" } else { "GET" }
+            let body = std.text.from_utf8_slice(req.body_bytes()) catch { std.Malformed { .. } => return .Reply(http.Response.status(400)) }
+            // Illisible, elle nomme un lancement qui n’est celui d’aucun.
+            let launch = std.text.from_utf8_slice(req.query()) catch { std.Malformed { .. } => "illisible" }
+            let answer = watched.with(|mut w: DevState| {
+                let current = w.news.launch.clone()
+                let kept: Option<str> = .None
+                let answer = route(mut w.requests, Call { method, path: file, launch, body }, |settings_text: str, text: str| {
+                    check_versions(binary, settings_text, text)
+                }, |version: sim.Version| -> Result<str, str> {
+                    match keep_version(dir, binary, version) {
+                        .Ok(changed) => {
+                            kept = .Some(changed.clone())
+                            .Ok(std.json.encode(valid_news(current, changed)))
+                        }
+                        .Err(message) => .Err(message.clone())
+                    }
+                })
+                // La page qui a gardé la version reçoit ses réglages avec la réponse, les autres par les nouvelles.
+                if kept is .Some(text) {
+                    adopt(mut w, text)
+                    let _ = http.SseHub.publish(NEWS_TOPIC, http.SseFrame.data(std.json.encode(w.news)))
+                }
+                answer
+            })
+            let response = http.Response.text(answer.status, answer.body).with_content_type("application/json")
+            return .Reply(response.with_header("Cache-Control", "no-store"))
+        }
+        if file == NEWS_TOPIC {
+            // La page reçoit tout de suite l'état présent, puis chaque changement.
+            let now = watched.with(|mut w: DevState| std.json.encode(w.news))
+            let _ = http.SseHub.subscribe(meta.conn_id, NEWS_TOPIC)
+            let _ = http.SseHub.push_to(meta.conn_id, http.SseFrame.data(now))
+            return .Sse { head: http.ResponseHead.sse() }
+        }
+        let response = match file {
+            "" => http.Response.text(200, dev_page(files.launch)).with_content_type("text/html; charset=utf-8")
+            "jeu.wasm" => http.Response.bytes(200, files.wasm.clone()).with_content_type("application/wasm")
+            "reglages.toml" => {
+                let settings = watched.with(|mut w: DevState| w.news.settings_text.clone())
+                http.Response.text(200, settings)
+            }
+            _ => return .Reply(http.Response.status(404))
+        }
+        // Un relancement change le jeu sans changer le lien : rien à garder en cache.
+        .Reply(response.with_header("Cache-Control", "no-store"))
+    }
+}
+
+/// La page du jeu publié, plus ce que seul `hglob dev` lui donne.
+priv fn dev_page(launch: str) -> str {
+    page.INDEX.replace("</script>", "${page.DEV_APPLY}${page.DEV_DESIGNATION}${page.DEV_LOOP.replace("LAUNCH", launch)}</script>\n${page.DEV_NEWS.replace("LAUNCH", launch)}")
+}
+
+/// Relit les réglages du jeu et dit aux pages ce qui a changé.
+priv layer SettingsWatch(dir: str, binary: str, watched: view std.sync.Mutex<DevState>): http.Ticker needs { http.SseHub, std.sys.Fs, std.sys.Process } {
+    fn on_tick(_now_ms: u64) -> http.TickAction {
+        let read: Result<str, str> = match read_settings_file(dir, true) {
+            .Ok(text) => .Ok(text.clone())
+            .Err(reply) => .Err(message_of(reply))
+        }
+        // shortcut: la validation bloque le serveur le temps d'un lancement du jeu, à chaque changement du fichier.
+        let changed = watched.with(|mut w: DevState| {
+            w.requests.turn()
+            let updated = refresh(mut w, read, |text: str| -> Result<(), str> {
+                match check_settings(binary, text, true) {
+                    .Ok(_) => .Ok(())
+                    .Err(reply) => .Err(message_of(reply))
+                }
+            })
+            if updated { Option.Some(std.json.encode(w.news)) } else { Option.None }
+        })
+        if changed is .Some(news) { let _ = http.SseHub.publish(NEWS_TOPIC, http.SseFrame.data(news.clone())) }
+        http.TickAction.Continue
+    }
+}
+
+/// Les adresses IPv4 que liste `ip -4 -o addr show`.
+priv fn addresses(shown: str) -> Vec<str> {
+    let found: Vec<str> = []
+    for line in shown.lines() {
+        let next = false
+        for word in line.split(" ") {
+            if word.is_empty() { continue }
+            if next {
+                found.push(word.split("/")[0].clone())
+                break
+            }
+            next = word == "inet"
+        }
+    }
+    found
+}
+
+priv fn links(config: Config, hosts: Vec<str>) -> Vec<str> {
+    let all: Vec<str> = []
+    for host in hosts { all.push("http://$host:${config.port}/${config.secret}/") }
+    all
+}
+
+priv fn machine_addresses(json: bool) -> Result<Vec<str>, sim.Reply> needs { std.sys.Process } {
+    let list = std.sys.command("ip")
+    list.args = ["-4", "-o", "addr", "show", "up"]
+    let failed = sim.error_reply("no_address", "impossible de lister les adresses de la machine avec la commande ip", json)
+    let shown = std.sys.Process.run(list) catch { _ => return .Err(failed) }
+    let found = addresses(shown.stdout)
+    if found.is_empty() { return .Err(failed) }
+    .Ok(found)
+}
+
+@derive(std.Json)
+priv struct Links {
+    links: Vec<str>
+}
+
+/// Après l'arrêt d'un serveur, le noyau relâche son port avec quelques millisecondes de retard : on insiste
+/// un peu avant de le dire pris. Toute autre panne se dit tout de suite.
+priv fn open_port(addr: u32, port: u16, config_file: str, json: bool) -> Result<std.os.Fd, sim.Reply> needs { std.sys.Clock, std.sys.Net } {
+    for _ in 0..10 {
+        match try http.listen_on(addr, port) {
+            .Ok(listener) => return .Ok(listener)
+            .Err(error) => if error.kind != (std.sys.IoKind.Other { code: std.os.EADDRINUSE }) {
+                return .Err(sim.error_reply("port_refused", "impossible d'ouvrir le port $port : droits insuffisants (sous 1024) ou réseau indisponible. Changer `port` dans $config_file changerait les liens.", json))
+            }
+        }
+        std.time.sleep(std.time.millis(50))
+    }
+    .Err(sim.error_reply("port_taken", "le port $port est pris. Fermez ce qui l'occupe : changer `port` dans $config_file changerait les liens.", json))
+}
+
+/// Compile le jeu, ouvre le port, donne les liens et sert jusqu'à ce qu'on l'arrête : ne rend qu'un échec.
+priv fn dev(dir: str, settings_text: str, json: bool) -> sim.Reply needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let .Some(config_file) = config_path() else { return sim.error_reply("invalid_config", "ni XDG_CONFIG_HOME ni HOME", json) }
+    let config = match load_config(config_file, json) {
+        .Ok(config) => config
+        .Err(reply) => return reply
+    }
+    let hosts = if config.open {
+        match machine_addresses(json) {
+            .Ok(hosts) => hosts
+            .Err(reply) => return reply
+        }
+    } else { ["127.0.0.1"].to_vec() }
+    // Ouvrir avant de compiler : un port pris se dit tout de suite.
+    let addr = if config.open { http.ANY_ADDR } else { http.LOOPBACK }
+    let listener = match open_port(addr, config.port, config_file, json) {
+        .Ok(listener) => move listener
+        .Err(reply) => return reply
+    }
+    let reply = serve_game(dir, settings_text, config, hosts, config_file, listener, json)
+    std.sys.Net.close_quiet(move listener)
+    reply
+}
+
+/// Compile le jeu, donne les liens et sert sur `listener`.
+priv fn serve_game(dir: str, settings_text: str, config: Config, hosts: Vec<str>, config_file: str, listener: std.os.Fd, json: bool) -> sim.Reply needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let wasm_file = ".blood/hglob/dev/jeu.wasm"
+    // Le programme natif de `hglob dev` est à part : un `hglob run` pendant qu'il tourne ne le change pas.
+    let native = ".blood/hglob/dev/jeu"
+    if compile_wasm(dir, settings_text, json, native, wasm_file) is .Err(reply) { return reply.clone() }
+    let built = std.path.join(dir, wasm_file)
+    let wasm = std.sys.Fs.read(built) catch {
+        std.sys.IoError { .. } => return sim.error_reply("build_failed", "impossible de lire $built", json)
+    }
+    let shown = links(config, hosts)
+    let out = ""
+    if json {
+        out = std.json.encode(Links { links: shown })
+        out.push("\n")
+    } else {
+        for link in shown { out.push("$link\n") }
+        if !config.open { out.push("Pour jouer depuis un autre appareil, mettez `reseaux = true` dans $config_file.\n") }
+        out.push("Ctrl-C pour arrêter.\n")
+    }
+    let failed = sim.error_reply("serve_failed", "le serveur s'est arrêté", json)
+    std.sys.Stdio.write_out(std.bytes.of_str(out)) catch { std.sys.IoError { .. } => return failed }
+    let tag = std.sys.Random.bytes(8) catch { std.os.Errno { .. } => return failed }
+    let files = Files { secret: config.secret.clone(), launch: std.enc.hex_str(tag), wasm: move wasm }
+    let watched = std.sync.Mutex.new(dev_state(files.launch, settings_text))
+    defer drop_watched(move watched)
+    let binary = std.path.join(dir, native)
+    provide { http.SseHub.Memory(http.SseHubConfig {}), http.WorkerLane.None, http.PipeLane.None, DevServer(files, dir.clone(), binary.clone(), watched), SettingsWatch(dir.clone(), binary, watched) } {
+        http.serve_exchange_on(listener, http.ServeOptions { tick_ms: .Some(200), config: http.Config { max_body: BODY_LIMIT } }) catch {
+            std.sys.IoError { .. } => return failed,
+            e => return sim.error_reply("serve_failed", "le serveur s'est arrêté : ${e}", json),
+        }
+    } catch { std.sys.IoError { .. } => return failed }
+    failed
+}

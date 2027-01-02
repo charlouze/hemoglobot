@@ -1,0 +1,241 @@
+/// Jouer une partie sans écran : des arguments en texte, une réponse en texte.
+namespace sim
+
+pub struct Reply {
+    pub code: u8
+    pub out: str
+}
+
+/// Des actions tenues pendant `ticks` ticks, en unités du jeu.
+@derive(Copy, std.Json)
+priv struct Hold {
+    ticks: u64
+    x: f64
+    y: f64
+}
+
+/// Pourquoi une commande échoue : `code` est stable, `message` est pour l'humain.
+@derive(std.Json)
+pub struct Failure {
+    pub code: str
+    pub message: str
+}
+
+@derive(std.Json)
+priv struct FailureReport {
+    error: Failure
+}
+
+@derive(std.Json)
+priv struct ObjectReport {
+    name: str
+    x: f64
+    y: f64
+    settings: Vec<str>
+    created_by: Event
+}
+
+@derive(std.Json)
+priv struct RunReport {
+    ticks: u64
+    ticks_per_second: u32
+    seed: u64
+    hash: str
+    over: bool
+    objects: Vec<ObjectReport>
+    /// Les événements de l'objet demandé par `--history`, depuis celui qui l'a créé.
+    @std.Json(omit_empty) history: Option<Vec<Event>>
+    /// Le hash après chaque tick, demandé par `--hashes`.
+    @std.Json(omit_empty) hashes: Option<Vec<str>>
+}
+
+/// La réponse d'erreur de toute commande ; `code` est stable, `message` est pour l'humain.
+pub fn error_reply(code: str, message: str, json: bool) -> Reply {
+    let out = if json {
+        let report = FailureReport { error: Failure { code: code.clone(), message: message.clone() } }
+        std.json.encode(report)
+    } else {
+        "erreur : $message"
+    }
+    out.push("\n")
+    Reply { code: 1, out }
+}
+
+priv fn hex(value: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for i in 0..16 {
+        let at = (value >> ((15 - i) * 4).to_u32()) & 15
+        out.push(digits[at..at + 1])
+    }
+    out
+}
+
+fn units(value: i32) -> f64 { value.to_f64() / ONE.to_f64() }
+
+fn to_fixed(value: f64) -> Option<i32> {
+    if value >= -32767.0 && value <= 32767.0 { .Some((value * ONE.to_f64()).to_i64().to_i32()) } else { .None }
+}
+
+priv struct Options {
+    /// Le replay à rejouer, ou celui que forment la graine, les réglages et les actions reçus.
+    source: Replay
+    ticks: u64
+    /// L'objet dont on demande l'histoire.
+    history_of: Option<u64>
+    hashes: bool
+    json: bool
+}
+
+priv fn actions_of<S, G: Game<S>>(game: G, holds: Vec<Hold>, ticks: u64, json: bool) -> Result<Vec<HeldAction>, Reply> {
+    let actions: Vec<HeldAction> = []
+    for hold in holds {
+        let x = to_fixed(hold.x)
+        let y = to_fixed(hold.y)
+        if x.is_none() || y.is_none() { return .Err(error_reply("invalid_action", "x et y vont de -32767 à 32767", json)) }
+        actions.push(HeldAction { ticks: hold.ticks, action: Action { x: x ?? 0, y: y ?? 0 } })
+    }
+    // Les ticks d'après la dernière action n'ont aucun mouvement.
+    actions.push(HeldAction { ticks, action: Action { x: 0, y: 0 } })
+    .Ok(actions)
+}
+
+priv fn parse<S, G: Game<S>>(game: G, args: Vec<str>, input: str, json: bool) -> Result<Options, Reply> {
+    let seed: Option<u64> = .None
+    let ticks: Option<u64> = .None
+    let history_of: Option<u64> = .None
+    let holds: Option<Vec<Hold>> = .None
+    let settings_text: Option<str> = .None
+    let from_replay = false
+    let hashes = false
+    let i: u64 = 0
+    loop {
+        if i >= args.len() { break }
+        let name = args[i].clone()
+        if name == "--json" || name == "--replay" || name == "--hashes" {
+            if name == "--replay" { from_replay = true }
+            if name == "--hashes" { hashes = true }
+            i += 1
+            continue
+        }
+        // Le texte des réglages peut commencer par n'importe quoi, `--` compris.
+        if name == "--settings" && i + 1 < args.len() {
+            settings_text = .Some(args[i + 1].clone())
+            i += 2
+            continue
+        }
+        if name != "--seed" && name != "--ticks" && name != "--actions" && name != "--history" {
+            return .Err(error_reply("unknown_argument", "argument inconnu : $name", json))
+        }
+        if i + 1 >= args.len() || args[i + 1].starts_with("--") {
+            return .Err(error_reply("missing_argument", "valeur manquante pour $name", json))
+        }
+        let value = args[i + 1].clone()
+        i += 2
+        if name == "--actions" {
+            holds = .Some(std.json.decode<Vec<Hold>>(value) catch {
+                std.json.Bad { .. } => return .Err(error_reply("invalid_action", "actions illisibles, attendu : [{\"ticks\":60,\"x\":-1,\"y\":0}]", json))
+            })
+            continue
+        }
+        let number = std.num.parse_u64(value) catch {
+            _ => return .Err(error_reply("invalid_argument", "$name attend un entier positif ou nul, reçu : $value", json))
+        }
+        if name == "--seed" { seed = .Some(number) } else if name == "--ticks" { ticks = .Some(number) } else { history_of = .Some(number) }
+    }
+    if from_replay {
+        if seed.is_some() || holds.is_some() || settings_text.is_some() {
+            return .Err(error_reply("unknown_argument", "--replay fixe déjà la graine, les réglages et les actions", json))
+        }
+        return match read_replay(game, input) {
+            .Ok(source) => .Ok(Options { source: source.clone(), ticks: ticks ?? std.u64.MAX, history_of, hashes, json })
+            .Err(failure) => .Err(error_reply(failure.code, failure.message, json))
+        }
+    }
+    let .Some(seed) = seed else { return .Err(error_reply("missing_argument", "argument manquant : --seed", json)) }
+    let .Some(ticks) = ticks else { return .Err(error_reply("missing_argument", "argument manquant : --ticks", json)) }
+    let .Some(settings) = settings_text else { return .Err(error_reply("missing_argument", "argument manquant : --settings", json)) }
+    let actions = match actions_of(game, holds ?? [], ticks, json) {
+        .Ok(actions) => actions
+        .Err(reply) => return .Err(reply.clone())
+    }
+    let source = Replay { seed, ticks_per_second: game.ticks_per_second(), settings, changes: [], actions: actions.clone() }
+    .Ok(Options { source, ticks, history_of, hashes, json })
+}
+
+priv fn play<S: std.Json + std.Storable, G: Game<S>>(game: G, options: Options) -> Reply {
+    let history = History { object_id: options.history_of ?? 0, events: [] }
+    let hashes: Vec<str> = []
+    let played = replayed(game, options.source, options.ticks, |playthrough: Playthrough<S>| {
+        if options.history_of.is_some() { history.follow(playthrough.events) }
+        if options.hashes && playthrough.tick > 0 { hashes.push(hex(hash(playthrough))) }
+    })
+    let live = match played {
+        .Ok(live) => live
+        .Err(failure) => return error_reply(failure.code, failure.message, options.json)
+    }
+    let playthrough = live.playthrough
+    let objects: Vec<ObjectReport> = []
+    for object in game.objects(playthrough.state) {
+        objects.push(ObjectReport {
+            name: object.name.clone(),
+            x: units(object.x),
+            y: units(object.y),
+            settings: object.settings.clone(),
+            created_by: object.created_by.clone(),
+        })
+    }
+    let report = RunReport {
+        ticks: playthrough.tick,
+        ticks_per_second: game.ticks_per_second(),
+        seed: options.source.seed,
+        hash: hex(hash(playthrough)),
+        over: is_over(game, playthrough),
+        objects,
+        history: if options.history_of.is_some() { .Some(history.events.clone()) } else { .None },
+        hashes: if options.hashes { .Some(hashes.clone()) } else { .None },
+    }
+    if options.json {
+        let out = std.json.encode(report)
+        out.push("\n")
+        return Reply { code: 0, out }
+    }
+    let out = "ticks ${report.ticks} (${report.ticks_per_second} par seconde), graine ${report.seed}\nhash ${report.hash}\n"
+    if report.over { out.push("partie terminée\n") }
+    for object in report.objects {
+        out.push("${object.name} x=${object.x} y=${object.y}\n")
+    }
+    if report.history is .Some(events) {
+        out.push("histoire :\n")
+        for event in events { out.push("${event.line()}\n") }
+    }
+    if report.hashes is .Some(each) {
+        for i in 0..each.len() { out.push("tick ${i + 1} : ${each[i]}\n") }
+    }
+    Reply { code: 0, out }
+}
+
+/// Vrai quand ces arguments demandent un replay : le programme du jeu le lit sur son entrée standard et le passe à
+/// `headless`.
+pub fn wants_replay(args: Vec<str>) -> bool { args.contains("--replay") }
+
+/// La commande `run` d'un jeu : `--seed N --ticks N --settings TOML [--actions JSON]`, ou `--replay [--ticks N]`
+/// avec le JSON du replay dans `input`. Les deux prennent `[--history ID] [--hashes] [--json]`.
+pub fn headless<S: std.Json + std.Storable, G: Game<S>>(game: G, args: Vec<str>, input: str) -> Reply {
+    let json = args.contains("--json")
+    // `--settings TOML --versions JSON`, que `hglob dev` demande pour la réponse d'un agent.
+    if args.len() >= 4 && args[0] == "--settings" && args[2] == "--versions" {
+        return match read_versions(game.settings(), args[1], args[3]) {
+            .Ok(versions) => {
+                let out = std.json.encode(versions)
+                out.push("\n")
+                Reply { code: 0, out }
+            }
+            .Err(failure) => error_reply(failure.code, failure.message, json)
+        }
+    }
+    match parse(game, args, input, json) {
+        .Ok(options) => play(game, options)
+        .Err(reply) => reply
+    }
+}

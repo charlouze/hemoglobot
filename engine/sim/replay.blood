@@ -1,0 +1,170 @@
+/// Le replay d'une partie : ce qui suffit à la rejouer à l'identique avec le même code.
+namespace sim
+
+/// La même action, tenue `ticks` ticks de suite.
+@derive(Copy, std.Json)
+pub struct HeldAction {
+    pub ticks: u64
+    pub action: Action
+}
+
+/// Des réglages donnés à la partie après son tick `tick`.
+@derive(std.Json)
+pub struct SettingsChange {
+    pub tick: u64
+    pub settings: str
+}
+
+/// Les réglages gardent le texte TOML reçu : le rejeu le valide comme la partie l'a fait.
+@derive(std.Json)
+pub struct Replay {
+    pub seed: u64
+    pub ticks_per_second: u32
+    pub settings: str
+    pub changes: Vec<SettingsChange>
+    pub actions: Vec<HeldAction>
+}
+
+/// Une partie et son replay, tenu à mesure qu'elle avance. Aucun état passé ni événement n'est gardé.
+pub struct Replayable<S> {
+    pub playthrough: Playthrough<S>
+    pub replay: Replay
+}
+
+pub fn Replayable.start<S: std.Storable, G: Game<S>>(game: G, seed: u64, settings_text: str) -> Result<Replayable<S>, Failure> {
+    let settings = match read_settings(game.settings(), settings_text) {
+        .Ok(settings) => settings
+        .Err(failure) => return .Err(failure)
+    }
+    let replay = Replay { seed, ticks_per_second: game.ticks_per_second(), settings: settings_text.clone(), changes: [], actions: [] }
+    .Ok(Replayable { playthrough: start(game, seed, settings), replay })
+}
+
+/// Avance d'un tick et le note. Une partie finie ne bouge plus.
+pub fn Replayable.advance<S: std.Storable, G: Game<S>>(mut live: Replayable<S>, game: G, action: Action) {
+    if is_over(game, live.playthrough) { return }
+    advance(game, mut live.playthrough, action)
+    let last = live.replay.actions.len()
+    if last > 0 {
+        let held = live.replay.actions[last - 1]
+        if held.action.x == action.x && held.action.y == action.y {
+            live.replay.actions[last - 1] = HeldAction { ticks: held.ticks + 1, action }
+            return
+        }
+    }
+    live.replay.actions.push(HeldAction { ticks: 1, action })
+}
+
+/// Donne à la partie les réglages d'un texte TOML, et note leur changement. Une partie finie reste finie :
+/// rend alors `false`.
+pub fn Replayable.change<S: std.Storable, G: Game<S>>(mut live: Replayable<S>, game: G, settings_text: str) -> Result<bool, Failure> {
+    let settings = match read_settings(game.settings(), settings_text) {
+        .Ok(settings) => settings
+        .Err(failure) => return .Err(failure)
+    }
+    if is_over(game, live.playthrough) { return .Ok(false) }
+    if std.json.encode(settings) == std.json.encode(live.playthrough.settings) { return .Ok(true) }
+    live.playthrough.settings = settings.clone()
+    live.replay.changes.push(SettingsChange { tick: live.playthrough.tick, settings: settings_text.clone() })
+    .Ok(true)
+}
+
+/// Les ticks qu'ont duré ses actions, c'est-à-dire la partie.
+pub fn Replay.ticks(replay: Replay) -> u64 {
+    let ticks: u64 = 0
+    for held in replay.actions { ticks = ticks.saturating_add(held.ticks) }
+    ticks
+}
+
+priv fn invalid_replay(message: str) -> Failure { Failure { code: "invalid_replay", message: message.clone() } }
+
+/// Les événements qui concernent un objet, depuis celui qui l'a créé.
+pub struct History {
+    pub object_id: u64
+    pub events: Vec<Event>
+}
+
+/// Ajoute à l'histoire ceux des événements d'un tick qui concernent son objet.
+pub fn History.follow(mut history: History, events: Vec<Event>) {
+    for event in events {
+        if event.object_id == history.object_id { history.events.push(event.clone()) }
+    }
+}
+
+/// Lit le JSON d'un replay de ce jeu. Tous ses réglages sont validés ici, pour le refuser avant de jouer.
+pub fn read_replay<S, G: Game<S>>(game: G, text: str) -> Result<Replay, Failure> {
+    let replay = std.json.decode<Replay>(text) catch {
+        std.json.Bad { at, field, expected, found } => {
+            let named = if field is .Some(name) { ", champ `$name`" } else { "" }
+            return .Err(invalid_replay("replay illisible ou incomplet à l'octet $at$named : attendu $expected, trouvé $found"))
+        }
+    }
+    if replay.ticks_per_second != game.ticks_per_second() {
+        return .Err(invalid_replay(
+            "ce replay va à ${replay.ticks_per_second} ticks par seconde, le jeu à ${game.ticks_per_second()}",
+        ))
+    }
+    let ticks = replay.ticks()
+    let previous: u64 = 0
+    let texts: Vec<str> = [replay.settings.clone()]
+    for change in replay.changes {
+        if change.tick < previous || change.tick > ticks {
+            return .Err(invalid_replay("replay incomplet : un changement de réglages au tick ${change.tick}, hors de l'ordre ou après la fin des actions"))
+        }
+        previous = change.tick
+        texts.push(change.settings.clone())
+    }
+    for settings_text in texts {
+        if read_settings(game.settings(), settings_text) is .Err(failure) {
+            return .Err(invalid_replay("réglages du replay refusés :\n${failure.message}"))
+        }
+    }
+    .Ok(replay.clone())
+}
+
+/// Les réglages en cours là où s'arrête le replay, en texte TOML.
+pub fn Replay.current_settings(replay: Replay) -> str {
+    let last = replay.changes.len()
+    if last == 0 { replay.settings.clone() } else { replay.changes[last - 1].settings.clone() }
+}
+
+/// L'histoire d'un objet, tirée d'un rejeu entier ; vide si le replay est refusé.
+pub fn history_of<S: std.Storable, G: Game<S>>(game: G, source: Replay, object_id: u64) -> Vec<Event> {
+    let history = History { object_id, events: [] }
+    let _ = replayed(game, source, std.u64.MAX, |playthrough: Playthrough<S>| { history.follow(playthrough.events) })
+    history.events.clone()
+}
+
+/// Rejoue un replay depuis son début, au plus jusqu'au tick `up_to`. `seen` voit la partie au départ puis
+/// après chaque tick, avant tout changement de réglages fait à ce tick. Un replay coupé avant sa fin s'arrête
+/// au même point ; rejoué en entier, il reçoit aussi les changements faits après son dernier tick. La partie
+/// rendue porte son propre replay, coupé au même endroit.
+pub fn replayed<S: std.Storable, G: Game<S>>(game: G, source: Replay, up_to: u64, seen: |Playthrough<S>| -> ()) -> Result<Replayable<S>, Failure> {
+    let live = match Replayable.start(game, source.seed, source.settings) {
+        .Ok(live) => live
+        .Err(failure) => return .Err(failure)
+    }
+    seen(live.playthrough)
+    let change_index: u64 = 0
+    let action_index: u64 = 0
+    let held_for: u64 = 0
+    loop {
+        while action_index < source.actions.len() && held_for >= source.actions[action_index].ticks {
+            action_index += 1
+            held_for = 0
+        }
+        let ended = action_index >= source.actions.len()
+        if !ended && live.playthrough.tick >= up_to { break }
+        // Les changements notés à ce tick, avant le suivant.
+        loop {
+            if change_index >= source.changes.len() || source.changes[change_index].tick > live.playthrough.tick { break }
+            if live.change(game, source.changes[change_index].settings) is .Err(failure) { return .Err(failure.clone()) }
+            change_index += 1
+        }
+        if ended || is_over(game, live.playthrough) { break }
+        live.advance(game, source.actions[action_index].action)
+        held_for += 1
+        seen(live.playthrough)
+    }
+    .Ok(live)
+}
