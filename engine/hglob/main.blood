@@ -1,7 +1,7 @@
 /// La commande `hglob`. Elle ne connaît aucun jeu : elle compile celui qu'on lui désigne et le lance.
 namespace hglob
 
-priv const USAGE: str = "usage : hglob run <dossier du jeu> --seed N --ticks N [--actions JSON] [--json], ou hglob build <dossier du jeu> [--json]"
+priv const USAGE: str = "usage : hglob run <dossier du jeu> --seed N --ticks N [--actions JSON] [--json], hglob build <dossier du jeu> [--json], ou hglob dev <dossier du jeu> [--json]"
 /// Le site publié d'un jeu, dans son dossier.
 priv const SITE: str = ".blood/hglob/site"
 
@@ -54,15 +54,21 @@ priv fn run_game(dir: str, args: Vec<str>, json: bool) -> sim.Reply needs { std.
     relay(ran.status, ran.stdout, ran.stderr, json)
 }
 
-/// Construit le site statique d'un jeu : la page, le jeu en WebAssembly et ses réglages, que le programme
-/// natif a d'abord validés.
-priv fn build_site(dir: str, settings_text: str, json: bool) -> sim.Reply needs { std.sys.Fs, std.sys.Process } {
+/// Valide les réglages par le programme natif, puis compile le jeu en WebAssembly dans `out`.
+priv fn compile_wasm(dir: str, settings_text: str, out: str, json: bool) -> Result<(), sim.Reply> needs { std.sys.Process } {
     let check: Vec<str> = ["--seed", "0", "--ticks", "0", "--settings", settings_text.clone()]
     if json { check.push("--json") }
     let checked = run_game(dir, check, json)
-    if checked.code != 0 { return checked }
-    let target = ["--target", "wasm32-unknown-unknown", "--emit", "cdylib", "-o", "$SITE/jeu.wasm"]
-    if compile(dir, target.to_vec(), json) is .Err(reply) { return reply.clone() }
+    if checked.code != 0 { return .Err(checked) }
+    let target = ["--target", "wasm32-unknown-unknown", "--emit", "cdylib", "-o"].to_vec()
+    target.push(out.clone())
+    compile(dir, target, json)
+}
+
+/// Construit le site statique d'un jeu : la page, le jeu en WebAssembly et ses réglages, que le programme
+/// natif a d'abord validés.
+priv fn build_site(dir: str, settings_text: str, json: bool) -> sim.Reply needs { std.sys.Fs, std.sys.Process } {
+    if compile_wasm(dir, settings_text, "$SITE/jeu.wasm", json) is .Err(reply) { return reply.clone() }
     let site = std.path.join(dir, SITE)
     write_site(site, settings_text) catch {
         std.sys.IoError { .. } => return sim.error_reply("write_failed", "impossible d'écrire le site dans $site", json)
@@ -79,15 +85,21 @@ priv struct Built {
 }
 
 priv fn write_site(site: str, settings_text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    write_public(std.path.join(site, "index.html"), page.INDEX)?
-    write_public(std.path.join(site, SETTINGS_FILE), settings_text)?
+    write_mode(std.path.join(site, "index.html"), page.INDEX, PUBLIC)?
+    write_mode(std.path.join(site, SETTINGS_FILE), settings_text, PUBLIC)?
 }
 
-/// Un fichier neuf naît lisible par son seul propriétaire : un serveur lancé par un autre compte doit le lire.
-priv fn write_public(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+/// Lisible par tous : un serveur lancé par un autre compte doit lire le site.
+priv const PUBLIC: u32 = 0o644
+
+priv fn write_mode(path: str, text: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.write(path, std.bytes.of_str(text))?
+    restrict(path, mode)?
+}
+
+priv fn restrict(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(path, .Read)?
-    let set = try std.sys.set_file_mode(fd, 0o644u32)
+    let set = try std.sys.set_file_mode(fd, mode)
     std.sys.Fs.close(move fd)?
     set?
 }
@@ -102,7 +114,7 @@ priv fn relay(status: std.sys.Exit, stdout: str, stderr: str, json: bool) -> sim
     sim.Reply { code, out: stdout.clone() }
 }
 
-pub fn cli(args: Vec<str>) -> sim.Reply needs { std.sys.Fs, std.sys.Process } {
+pub fn cli(args: Vec<str>) -> sim.Reply needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio } {
     let json = args.contains("--json")
     let words: Vec<str> = []
     for arg in args {
@@ -110,14 +122,14 @@ pub fn cli(args: Vec<str>) -> sim.Reply needs { std.sys.Fs, std.sys.Process } {
     }
     if words.is_empty() { return sim.error_reply("missing_argument", USAGE.clone(), json) }
     let command = words[0].clone()
-    if command != "run" && command != "build" { return sim.error_reply("unknown_command", "commande inconnue : $command", json) }
+    if command != "run" && command != "build" && command != "dev" { return sim.error_reply("unknown_command", "commande inconnue : $command", json) }
     if words.len() < 2 || words[1].starts_with("--") {
         return sim.error_reply("missing_argument", "argument manquant : le dossier du jeu. $USAGE", json)
     }
     if words.contains("--settings") {
         return sim.error_reply("unknown_argument", "argument inconnu : --settings (les réglages se lisent dans $SETTINGS_FILE)", json)
     }
-    if command == "build" && words.len() > 2 {
+    if command != "run" && words.len() > 2 {
         return sim.error_reply("unknown_argument", "argument inconnu : ${words[2]}. $USAGE", json)
     }
     let dir = words[1].clone()
@@ -128,6 +140,7 @@ pub fn cli(args: Vec<str>) -> sim.Reply needs { std.sys.Fs, std.sys.Process } {
         .Err(reply) => return reply
     }
     if command == "build" { return build_site(dir, settings_text, json) }
+    if command == "dev" { return dev(dir, settings_text, json) }
     let rest: Vec<str> = ["--settings", settings_text.clone()]
     if json { rest.push("--json") }
     for i in 2..words.len() { rest.push(words[i].clone()) }

@@ -1,6 +1,6 @@
 namespace hglob
 
-fn call(line: str) -> sim.Reply needs { std.sys.Fs, std.sys.Process } {
+fn call(line: str) -> sim.Reply needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio } {
     let args: Vec<str> = []
     for word in line.split(" ") { args.push(word.clone()) }
     cli(args)

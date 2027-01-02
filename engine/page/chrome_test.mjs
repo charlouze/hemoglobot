@@ -1,10 +1,10 @@
-// La page de Leuko dans un vrai Chrome : `node --test engine/page/chrome_test.mjs`.
+// La page de Leuko dans un vrai Chrome, publiée puis sous `hglob dev` : `node --test engine/page/chrome_test.mjs`.
 // Il faut node 22 au moins, blood et Chrome (`CHROME` donne son chemin s'il n'est pas `google-chrome`).
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { cp, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
-import { tmpdir } from 'node:os';
+import { networkInterfaces, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { after, before, test } from 'node:test';
 
@@ -125,6 +125,7 @@ before(async () => {
 });
 
 after(async () => {
+  for (const child of devs) child.kill();
   server?.close();
   if (chrome && chrome.exitCode === null) {
     const exited = new Promise((done) => chrome.on('exit', done));
@@ -241,4 +242,76 @@ test('a slow machine slows the playthrough down and skips no tick', async () => 
   assert.ok(ticks <= 4 * frames && ticks < 60, JSON.stringify({ ticks, frames }));
   await assertSameHash();
   assert.deepEqual(errors, []);
+});
+
+// `hglob dev` avec la configuration de machine de `dir`, jamais celle de l'humain.
+const devs = new Set();
+async function dev() {
+  const child = spawn(hglob, ['dev', GAME, '--json'], { cwd: ROOT, env: { ...process.env, XDG_CONFIG_HOME: join(dir, 'config') } });
+  devs.add(child);
+  const exited = new Promise((done) => child.on('exit', done));
+  let out = '';
+  const line = await new Promise((done) => {
+    child.stdout.on('data', (chunk) => { if ((out += chunk).includes('\n')) done(out); });
+    exited.then(() => done(out));
+  });
+  const stop = async () => { child.kill(); await exited; devs.delete(child); };
+  return { ...JSON.parse(line), exited, stop };
+}
+const status = async (link) => (await fetch(link)).status;
+
+test('hglob dev serves the game under one lasting link, and nothing without its secret', async () => {
+  const file = join(dir, 'config', 'hglob', 'config.toml');
+  const free = createServer();
+  await new Promise((done) => free.listen(0, '0.0.0.0', done));
+  const { port } = free.address();
+  await new Promise((done) => free.close(done));
+  await mkdir(join(dir, 'config', 'hglob'), { recursive: true });
+  await writeFile(file, `port = ${port}\n`, { mode: 0o644 });
+  const outside = Object.values(networkInterfaces()).flat().filter((at) => at.family === 'IPv4' && !at.internal).map((at) => at.address);
+
+  let server = await dev();
+  const [link] = server.links;
+  assert.equal((await stat(file)).mode & 0o777, 0o600, 'le secret reste à son propriétaire');
+  assert.deepEqual(server.links, [link]);
+  assert.match(link, new RegExp(`^http://127\\.0\\.0\\.1:${port}/[0-9a-f]{32}/$`));
+  for (const address of outside) await assert.rejects(fetch(link.replace('127.0.0.1', address)), 'fermé aux réseaux');
+  await send('Page.navigate', { url: `${link}?seed=1` });
+  await until('location.port !== "" && window.probe?.drawing?.tick > 0');
+  await assertSameHash();
+  for (const path of ['', 'jeu.wasm', 'reglages.toml']) {
+    assert.equal(await status(link + path), 200, path);
+    assert.equal(await status(new URL(`/${path}`, link)), 403, path);
+  }
+
+  const second = await dev();
+  assert.equal(second.error.code, 'port_taken');
+  assert.equal(await second.exited, 1);
+
+  await server.stop();
+  server = await dev();
+  assert.deepEqual(server.links, [link], JSON.stringify(server.error));
+  assert.equal(await status(link), 200);
+  await server.stop();
+
+  const opened = (await readFile(file, 'utf8')) + 'reseaux = true\n';
+  await writeFile(file, opened);
+  server = await dev();
+  const secret = new URL(link).pathname;
+  // Node tait les interfaces sans porteuse, comme un pont Docker vide, que `hglob dev` liste aussi.
+  const hosts = server.links.map((at) => new URL(at).hostname);
+  for (const address of ['127.0.0.1', ...outside]) assert.ok(hosts.includes(address), `${address} sans lien : ${hosts}`);
+  for (const at of server.links) {
+    assert.equal(new URL(at).pathname, secret);
+    assert.equal(await status(at), 200, at);
+    assert.equal(await status(new URL('/', at)), 403, at);
+  }
+  await server.stop();
+
+  await writeFile(file, (await readFile(file, 'utf8')).replace(/^secret = .*$/m, 'secret = ""'));
+  server = await dev();
+  assert.notEqual(new URL(server.links[0]).pathname, secret);
+  assert.equal(await status(server.links[0]), 200);
+  assert.equal(await status(link), 403);
+  await server.stop();
 });
