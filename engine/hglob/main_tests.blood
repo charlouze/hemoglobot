@@ -47,3 +47,17 @@ test "a settings file that cannot be handed to the game is an error before anyth
         }
     }
 }
+
+test "build refuses what it cannot build before writing anything" {
+    provide { std.sys.Host } {
+        assert call("build --json").out.contains("\"code\":\"missing_argument\"")
+        assert call("build nowhere --json").out.contains("\"code\":\"unknown_game\"")
+        assert call("build nowhere --seed 1 --json").out.contains("\"code\":\"unknown_argument\"")
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("jeu") catch { std.sys.IoError { .. } => assert false }
+            std.sys.Fs.write("jeu/package.blood", []) catch { std.sys.IoError { .. } => assert false }
+            assert call("build jeu --json").out.contains("\"code\":\"unreadable_settings\"")
+            assert !(std.sys.Fs.exists("jeu/.blood") catch { std.sys.IoError { .. } => true })
+        }
+    }
+}

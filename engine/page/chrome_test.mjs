@@ -1,0 +1,244 @@
+// La page de Leuko dans un vrai Chrome : `node --test engine/page/chrome_test.mjs`.
+// Il faut node 22 au moins, blood et Chrome (`CHROME` donne son chemin s'il n'est pas `google-chrome`).
+import assert from 'node:assert/strict';
+import { execFileSync, spawn } from 'node:child_process';
+import { cp, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { after, before, test } from 'node:test';
+
+const ROOT = resolve(import.meta.dirname, '../..');
+const GAME = 'games/leuko';
+const ONE = 65536;
+let dir, hglob, site, server, url, chrome, send, settings;
+const errors = [];
+
+// Espionne les appels de la page à son module, pour rejouer ses actions avec `hglob run`.
+const PROBE = `
+const real = WebAssembly.instantiate;
+WebAssembly.instantiate = async (...args) => {
+  const game = (await real(...args)).instance.exports;
+  const probe = window.probe = { starts: 0, frames: 0 };
+  const hg = (op, h, a, b, data, length, out, size) => {
+    const result = game.hg(op, h, a, b, data, length, out, size);
+    if (op === 0) Object.assign(probe, { starts: probe.starts + 1, seed: a, handle: result, actions: [] });
+    if (op === 1) probe.actions.push([a, b]);
+    if (op === 2) probe.drawing = JSON.parse(new TextDecoder().decode(new Uint8Array(game.memory.buffer, out, Number(result))));
+    return result;
+  };
+  probe.hash = () => BigInt.asUintN(64, game.hg(3, probe.handle, 0, 0, 0, 0, 0, 0)).toString(16).padStart(16, '0');
+  const exports = { ...game, hg };
+  return { instance: { exports } };
+};
+// Une machine lente : une image toutes les 200 ms.
+if (location.search.includes('slow')) {
+  window.requestAnimationFrame = (draw) => setTimeout(() => { if (window.probe) window.probe.frames += 1; draw(performance.now()); }, 200);
+}`;
+
+const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+async function evaluate(expression) {
+  const { result, exceptionDetails } = await send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true });
+  assert.equal(exceptionDetails, undefined, JSON.stringify(exceptionDetails));
+  return result.value;
+}
+async function until(expression, ms = 15000) {
+  for (const end = Date.now() + ms; Date.now() < end; await sleep(50)) {
+    if (await evaluate(expression)) return;
+  }
+  assert.fail(`jamais vrai : ${expression} ; erreurs : ${errors.join(' ; ')}`);
+}
+const player = () => evaluate('({ x: probe.drawing.player_x / 65536, y: probe.drawing.player_y / 65536 })');
+async function open(query) {
+  await send('Page.navigate', { url: `${url}/?${query}` });
+  await until(`location.search === '?${query}' && window.probe?.drawing?.tick > 0`);
+}
+// Où se trouve à l'écran un point du jeu, donné en unités.
+const onScreen = (x, y) => evaluate(`(() => {
+  const s = Math.min(innerWidth / 360, innerHeight / 640);
+  return { x: (innerWidth - 360 * s) / 2 + ${x} * s, y: (innerHeight - 640 * s) / 2 + ${y} * s, s };
+})()`);
+const key = (type, code, windowsVirtualKeyCode) => send('Input.dispatchKeyEvent', { type, code, key: code, windowsVirtualKeyCode });
+const mouse = (type, { x, y }) => send('Input.dispatchMouseEvent', { type, x, y, button: 'left', clickCount: 1 });
+const touch = (type, ...points) => send('Input.dispatchTouchEvent', { type, touchPoints: points });
+
+// Rejoue avec `hglob run` ce que la page a joué, et compare les hash.
+async function assertSameHash() {
+  const page = await evaluate('({ seed: probe.seed, actions: probe.actions, hash: probe.hash(), tick: probe.drawing.tick })');
+  assert.equal(page.actions.length, page.tick, 'un tick par action, aucun sauté');
+  const holds = [];
+  for (const [x, y] of page.actions) {
+    const last = holds.at(-1);
+    if (last && last.x === x / ONE && last.y === y / ONE) last.ticks += 1;
+    else holds.push({ ticks: 1, x: x / ONE, y: y / ONE });
+  }
+  const run = JSON.parse(execFileSync(hglob, ['run', GAME, '--seed', String(page.seed), '--ticks', String(page.tick),
+    '--actions', JSON.stringify(holds), '--json'], { cwd: ROOT, encoding: 'utf8' }));
+  assert.equal(run.hash, page.hash);
+}
+
+before(async () => {
+  dir = await mkdtemp(join(tmpdir(), 'hglob-chrome-'));
+  hglob = join(dir, 'hglob');
+  execFileSync('blood', ['build', 'hglob.main', '-o', hglob], { cwd: ROOT });
+  site = JSON.parse(execFileSync(hglob, ['build', GAME, '--json'], { cwd: ROOT, encoding: 'utf8' })).site;
+  // N'importe quel serveur de fichiers : il n'annonce que le type de la page, et sert sous un sous-dossier.
+  server = createServer(async (request, response) => {
+    const name = new URL(request.url, 'http://x').pathname.replace('/leuko/', '') || 'index.html';
+    try {
+      const body = name === 'reglages.toml' && settings ? settings : await readFile(join(ROOT, site, name));
+      response.writeHead(200, name === 'index.html' ? { 'content-type': 'text/html' } : {}).end(body);
+    } catch {
+      response.writeHead(404).end();
+    }
+  });
+  await new Promise((done) => server.listen(0, '127.0.0.1', done));
+  url = `http://127.0.0.1:${server.address().port}/leuko`;
+
+  chrome = spawn(process.env.CHROME ?? 'google-chrome', ['--headless=new', '--remote-debugging-port=0',
+    `--user-data-dir=${join(dir, 'profile')}`, '--no-first-run', 'about:blank']);
+  const host = await new Promise((done, fail) => {
+    chrome.on('error', fail);
+    let text = '';
+    chrome.stderr.on('data', (chunk) => {
+      const found = (text += chunk).match(/DevTools listening on ws:\/\/([^/]+)\//);
+      if (found) done(found[1]);
+    });
+  });
+  const targets = await (await fetch(`http://${host}/json`)).json();
+  const socket = new WebSocket(targets.find((target) => target.type === 'page').webSocketDebuggerUrl);
+  await new Promise((done) => socket.addEventListener('open', done));
+  const pending = new Map();
+  let id = 0;
+  socket.addEventListener('message', ({ data }) => {
+    const message = JSON.parse(data);
+    if (message.method === 'Runtime.exceptionThrown') errors.push(JSON.stringify(message.params.exceptionDetails));
+    pending.get(message.id)?.(message);
+  });
+  send = (method, params = {}) => new Promise((done, fail) => {
+    pending.set(++id, ({ result, error }) => (error ? fail(new Error(error.message)) : done(result)));
+    socket.send(JSON.stringify({ id, method, params }));
+  });
+  await send('Runtime.enable');
+  await send('Page.enable');
+  await send('Page.addScriptToEvaluateOnNewDocument', { source: PROBE });
+});
+
+after(async () => {
+  server?.close();
+  if (chrome && chrome.exitCode === null) {
+    const exited = new Promise((done) => chrome.on('exit', done));
+    chrome.kill();
+    await exited;
+  }
+  if (dir) await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+});
+
+test('the keyboard leads Leuko, and the page plays the same playthrough as hglob run', async () => {
+  await open('seed=1');
+  const start = await player();
+  await key('keyDown', 'ArrowLeft', 37);
+  await sleep(300);
+  await key('keyUp', 'ArrowLeft', 37);
+  await key('keyDown', 'KeyW', 87);
+  await sleep(300);
+  await key('keyUp', 'KeyW', 87);
+  await sleep(100);
+  const end = await player();
+  assert.ok(end.x < start.x - 20 && end.y < start.y - 20, JSON.stringify({ start, end }));
+  await assertSameHash();
+});
+
+test('the mouse leads Leuko to where it points', async () => {
+  await open('seed=2');
+  await mouse('mouseMoved', await onScreen(80, 450));
+  await until('Math.abs(probe.drawing.player_x / 65536 - 80) < 2 && Math.abs(probe.drawing.player_y / 65536 - 450) < 2');
+  await assertSameHash();
+});
+
+test('a finger drags Leuko by as much as it slides, from anywhere', async () => {
+  await send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 3, mobile: true });
+  await send('Emulation.setTouchEmulationEnabled', { enabled: true });
+  await open('seed=3');
+  const start = await player();
+  const from = await onScreen(300, 200);
+  await touch('touchStart', { x: from.x, y: from.y });
+  await touch('touchMove', { x: from.x - 60 * from.s, y: from.y - 40 * from.s });
+  await sleep(600);
+  await touch('touchEnd');
+  const end = await player();
+  assert.ok(Math.abs(end.x - (start.x - 60)) < 2 && Math.abs(end.y - (start.y - 40)) < 2, JSON.stringify({ start, end }));
+  await assertSameHash();
+  await send('Emulation.setTouchEmulationEnabled', { enabled: false });
+  await send('Emulation.clearDeviceMetricsOverride');
+});
+
+test('at zero life the playthrough is over, and one gesture starts another', async () => {
+  settings = (await readFile(join(ROOT, GAME, 'reglages.toml'), 'utf8')).replace(/^vie = 3 /m, 'vie = 1 ');
+  await open('seed=1');
+  await until('probe.drawing.over && !document.querySelector("div").hidden', 30000);
+  const over = await evaluate('probe.actions.length');
+  await sleep(300);
+  assert.equal(await evaluate('probe.actions.length'), over, 'une partie finie n’avance plus');
+  await key('keyDown', 'Space', 32);
+  await key('keyUp', 'Space', 32);
+  await until('probe.starts === 2 && !probe.drawing.over && document.querySelector("div").hidden');
+  await until('probe.drawing.over', 30000);
+  await mouse('mousePressed', { x: 10, y: 10 });
+  await mouse('mouseReleased', { x: 10, y: 10 });
+  await until('probe.starts === 3 && !probe.drawing.over');
+  settings = undefined;
+});
+
+test('the finger that starts a new playthrough leads Leuko at once, and a second finger does not take over', async () => {
+  await send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 3, mobile: true });
+  await send('Emulation.setTouchEmulationEnabled', { enabled: true });
+  settings = (await readFile(join(ROOT, GAME, 'reglages.toml'), 'utf8')).replace(/^vie = 3 /m, 'vie = 1 ');
+  await open('seed=1');
+  await until('probe.drawing.over && !document.querySelector("div").hidden', 30000);
+  const from = await onScreen(300, 300);
+  const finger = { x: from.x, y: from.y, id: 1 };
+  await touch('touchStart', finger);
+  await until('probe.starts === 2');
+  const start = await player();
+  await touch('touchMove', { ...finger, x: from.x - 30 * from.s });
+  const other = { x: 20, y: 200, id: 2 };
+  await touch('touchStart', { ...finger, x: from.x - 30 * from.s }, other);
+  // Chrome relâche les doigts nommés par `touchEnd`.
+  await touch('touchEnd', other);
+  await touch('touchMove', { ...finger, x: from.x - 60 * from.s });
+  await sleep(500);
+  const end = await player();
+  await touch('touchEnd');
+  assert.ok(Math.abs(end.x - (start.x - 60)) < 2, JSON.stringify({ start, end }));
+  settings = undefined;
+  await send('Emulation.setTouchEmulationEnabled', { enabled: false });
+  await send('Emulation.clearDeviceMetricsOverride');
+});
+
+test('a page that cannot load its game says so', async () => {
+  await send('Page.navigate', { url: url.replace('/leuko', '/nowhere/') });
+  await until('document.querySelector("div")?.hidden === false');
+  errors.length = 0;
+});
+
+test('settings the Engine refuses make the build fail', async () => {
+  const copy = join(dir, 'copy');
+  for (const part of ['workspace.blood', 'package.lock', 'engine', GAME]) await cp(join(ROOT, part), join(copy, part), { recursive: true });
+  const file = join(copy, GAME, 'reglages.toml');
+  await writeFile(file, (await readFile(file, 'utf8')).replace(/^cadence = 8 /m, 'cadence = 0 '));
+  assert.throws(() => execFileSync(hglob, ['build', GAME, '--json'], { cwd: copy, encoding: 'utf8' }), (failure) => {
+    assert.equal(JSON.parse(failure.stdout).error.code, 'invalid_setting');
+    return true;
+  });
+});
+
+test('a slow machine slows the playthrough down and skips no tick', async () => {
+  await open('seed=4&slow');
+  await sleep(2000);
+  const { ticks, frames } = await evaluate('({ ticks: probe.actions.length, frames: probe.frames })');
+  // 5 images par seconde de 4 ticks au plus : bien moins que les 60 ticks par seconde du jeu.
+  assert.ok(ticks <= 4 * frames && ticks < 60, JSON.stringify({ ticks, frames }));
+  await assertSameHash();
+  assert.deepEqual(errors, []);
+});

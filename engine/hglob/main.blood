@@ -1,7 +1,9 @@
 /// La commande `hglob`. Elle ne connaît aucun jeu : elle compile celui qu'on lui désigne et le lance.
 namespace hglob
 
-priv const USAGE: str = "usage : hglob run <dossier du jeu> --seed N --ticks N [--actions JSON] [--json]"
+priv const USAGE: str = "usage : hglob run <dossier du jeu> --seed N --ticks N [--actions JSON] [--json], ou hglob build <dossier du jeu> [--json]"
+/// Le site publié d'un jeu, dans son dossier.
+priv const SITE: str = ".blood/hglob/site"
 
 /// Le fichier de réglages d'un jeu, à la racine de son dossier.
 priv const SETTINGS_FILE: str = "reglages.toml"
@@ -24,18 +26,25 @@ priv fn read_settings_file(dir: str, json: bool) -> Result<str, sim.Reply> needs
     .Ok(text)
 }
 
-/// Compile le programme natif du jeu et lui passe les arguments de `run`.
-priv fn run_game(dir: str, args: Vec<str>, json: bool) -> sim.Reply needs { std.sys.Process } {
-    let binary = std.path.join(dir, ".blood/hglob/jeu")
+/// Lance `blood build` dans le dossier d'un jeu.
+priv fn compile(dir: str, args: Vec<str>, json: bool) -> Result<(), sim.Reply> needs { std.sys.Process } {
     let build = std.sys.command("blood")
-    build.args = ["build", "-o", ".blood/hglob/jeu"]
+    build.args = ["build"]
+    for arg in args { build.args.push(arg.clone()) }
     build.cwd = dir.clone()
     let built = std.sys.Process.run_status(build) catch {
-        std.sys.IoError { .. } => return sim.error_reply("build_failed", "impossible de lancer blood : est-il installé et dans le PATH ?", json)
+        std.sys.IoError { .. } => return .Err(sim.error_reply("build_failed", "impossible de lancer blood : est-il installé et dans le PATH ?", json))
     }
     if built.status != (.Code { code: 0 }) {
-        return sim.error_reply("build_failed", "le jeu ne compile pas :\n${built.stdout}${built.stderr}", json)
+        return .Err(sim.error_reply("build_failed", "le jeu ne compile pas :\n${built.stdout}${built.stderr}", json))
     }
+    .Ok(())
+}
+
+/// Compile le programme natif du jeu et lui passe les arguments de `run`.
+priv fn run_game(dir: str, args: Vec<str>, json: bool) -> sim.Reply needs { std.sys.Process } {
+    if compile(dir, ["-o", ".blood/hglob/jeu"], json) is .Err(reply) { return reply.clone() }
+    let binary = std.path.join(dir, ".blood/hglob/jeu")
     // `/` en tête de chemin relatif : le programme se cherche depuis ici, pas dans le PATH.
     let run = std.sys.command(if binary.starts_with("/") { binary.clone() } else { "./$binary" })
     run.args = args.clone()
@@ -43,6 +52,44 @@ priv fn run_game(dir: str, args: Vec<str>, json: bool) -> sim.Reply needs { std.
         std.sys.IoError { .. } => return sim.error_reply("game_crashed", "le programme du jeu ne se lance pas", json)
     }
     relay(ran.status, ran.stdout, ran.stderr, json)
+}
+
+/// Construit le site statique d'un jeu : la page, le jeu en WebAssembly et ses réglages, que le programme
+/// natif a d'abord validés.
+priv fn build_site(dir: str, settings_text: str, json: bool) -> sim.Reply needs { std.sys.Fs, std.sys.Process } {
+    let check: Vec<str> = ["--seed", "0", "--ticks", "0", "--settings", settings_text.clone()]
+    if json { check.push("--json") }
+    let checked = run_game(dir, check, json)
+    if checked.code != 0 { return checked }
+    let target = ["--target", "wasm32-unknown-unknown", "--emit", "cdylib", "-o", "$SITE/jeu.wasm"]
+    if compile(dir, target.to_vec(), json) is .Err(reply) { return reply.clone() }
+    let site = std.path.join(dir, SITE)
+    write_site(site, settings_text) catch {
+        std.sys.IoError { .. } => return sim.error_reply("write_failed", "impossible d'écrire le site dans $site", json)
+    }
+    if !json { return sim.Reply { code: 0, out: "site construit dans $site\n" } }
+    let out = std.json.encode(Built { site })
+    out.push("\n")
+    sim.Reply { code: 0, out }
+}
+
+@derive(std.Json)
+priv struct Built {
+    site: str
+}
+
+priv fn write_site(site: str, settings_text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_public(std.path.join(site, "index.html"), page.INDEX)?
+    write_public(std.path.join(site, SETTINGS_FILE), settings_text)?
+}
+
+/// Un fichier neuf naît lisible par son seul propriétaire : un serveur lancé par un autre compte doit le lire.
+priv fn write_public(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+    let fd = std.sys.Fs.open(path, .Read)?
+    let set = try std.sys.set_file_mode(fd, 0o644u32)
+    std.sys.Fs.close(move fd)?
+    set?
 }
 
 /// Le programme d'un jeu répond lui-même avec le code 0 ou 1 ; toute autre fin est un plantage.
@@ -63,12 +110,15 @@ pub fn cli(args: Vec<str>) -> sim.Reply needs { std.sys.Fs, std.sys.Process } {
     }
     if words.is_empty() { return sim.error_reply("missing_argument", USAGE.clone(), json) }
     let command = words[0].clone()
-    if command != "run" { return sim.error_reply("unknown_command", "commande inconnue : $command", json) }
+    if command != "run" && command != "build" { return sim.error_reply("unknown_command", "commande inconnue : $command", json) }
     if words.len() < 2 || words[1].starts_with("--") {
         return sim.error_reply("missing_argument", "argument manquant : le dossier du jeu. $USAGE", json)
     }
     if words.contains("--settings") {
         return sim.error_reply("unknown_argument", "argument inconnu : --settings (les réglages se lisent dans $SETTINGS_FILE)", json)
+    }
+    if command == "build" && words.len() > 2 {
+        return sim.error_reply("unknown_argument", "argument inconnu : ${words[2]}. $USAGE", json)
     }
     let dir = words[1].clone()
     let exists = std.sys.Fs.exists(std.path.join(dir, "package.blood")) catch { std.sys.IoError { .. } => false }
@@ -77,6 +127,7 @@ pub fn cli(args: Vec<str>) -> sim.Reply needs { std.sys.Fs, std.sys.Process } {
         .Ok(text) => text
         .Err(reply) => return reply
     }
+    if command == "build" { return build_site(dir, settings_text, json) }
     let rest: Vec<str> = ["--settings", settings_text.clone()]
     if json { rest.push("--json") }
     for i in 2..words.len() { rest.push(words[i].clone()) }

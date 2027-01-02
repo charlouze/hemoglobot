@@ -7,3 +7,9 @@ pub fn main() -> u8 {
         reply.code
     }
 }
+
+/// La partie jouée par la page : voir `sim.web`.
+@export("hg")
+pub fn hg(op: u32, h: u64, a: i32, b: i32, settings_text: [u8], mut out: [u8]) -> u64 {
+    sim.web(LeukoGame {}, op, h, a, b, settings_text, mut out)
+}

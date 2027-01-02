@@ -10,9 +10,13 @@ Toute commande `hglob` donne avec `--json` une sortie qu'un programme peut lire,
 
 `hglob run` joue une partie sans écran, à partir d'une graine, d'un nombre de ticks et d'actions, et donne l'état final et son hash.
 
+`hglob build` construit le jeu publié : un site statique où les réglages sont intégrés et où la boucle « montrer, dire, choisir » est absente.
+
 ## Partie
 
 Une partie avance par ticks de durée fixe. Chaque jeu choisit leur fréquence, 60 par seconde par défaut, et elle ne change pas pendant la partie.
+
+Seul l'affichage s'adapte à la machine. Une machine trop lente ralentit la partie et ne saute aucun tick.
 
 Chaque objet donne son nom, les réglages qui le gouvernent et l'événement qui l'a créé. Chaque événement donne sa cause : un autre événement, une action ou le début de la partie.
 

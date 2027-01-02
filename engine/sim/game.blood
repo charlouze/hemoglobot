@@ -76,6 +76,24 @@ pub struct GameObject {
     pub created_by: Event
 }
 
+/// L'écran d'un jeu, en unités entières ; `color` est une couleur CSS.
+@derive(std.Json)
+pub struct Screen {
+    pub width: i32
+    pub height: i32
+    pub color: str
+}
+
+/// Un disque à dessiner, en virgule fixe. `object_id` nomme l'objet montré par le numéro de l'événement qui l'a créé.
+@derive(std.Json)
+pub struct Shape {
+    pub object_id: u64
+    pub x: i32
+    pub y: i32
+    pub radius: i32
+    pub color: str
+}
+
 /// Un tableau à capacité fixe, parcouru dans l'ordre de ses places.
 @derive(std.Json)
 pub struct Pool<T> {
@@ -129,4 +147,9 @@ pub trait Game<S> {
     /// La fin de la partie, relue à chaque tick avec les réglages du moment.
     fn is_over(game: Self, state: S, settings: Settings) -> bool
     fn objects(game: Self, state: S) -> Vec<GameObject>
+    fn screen(game: Self) -> Screen
+    /// La position de ce que le joueur dirige : la page y rapporte la souris et le doigt.
+    fn player(game: Self, state: S) -> (i32, i32)
+    /// Le dessin, de l'arrière vers l'avant.
+    fn draw(game: Self, state: S) -> Vec<Shape>
 }

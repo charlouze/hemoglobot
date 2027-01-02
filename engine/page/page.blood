@@ -1,0 +1,186 @@
+/// La page d'un jeu : elle change le clavier, la souris et le doigt en actions et dessine les formes
+/// que le jeu décrit, sans rien savoir de lui. Elle attend à côté d'elle `jeu.wasm` et `reglages.toml`.
+namespace page
+
+// Dans le script et le style, des apostrophes seulement : `"#` fermerait la chaîne.
+pub const INDEX: str = r#"<!doctype html>
+<html lang="fr">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hemoglobot</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: black; }
+  * { touch-action: none; user-select: none; -webkit-user-select: none; }
+  canvas { display: block; width: 100%; height: 100%; }
+  div { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
+        padding: 1em; background: rgba(0, 0, 0, .6); color: white; font: 1.25rem system-ui, sans-serif; text-align: center; }
+  div[hidden] { display: none; }
+</style>
+<canvas aria-label="Partie"></canvas>
+<div role="status" hidden></div>
+<script type="module">
+const ONE = 65536;
+// Bien plus loin que ce qu'un jeu parcourt en un tick : il borne lui-même à sa vitesse.
+const FAR = 1000 * ONE;
+// Au-delà, la partie ralentit au lieu de courir après l'horloge.
+const MAX_TICKS_PER_FRAME = 4;
+const OUT_SIZE = 1 << 20;
+// Les opérations de `sim.web`.
+const START = 0, STEP = 1, DRAW = 2;
+const KEYS = {
+  ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1],
+  KeyA: [-1, 0], KeyD: [1, 0], KeyW: [0, -1], KeyS: [0, 1],
+};
+
+const canvas = document.querySelector('canvas');
+const context = canvas.getContext('2d');
+const message = document.querySelector('div');
+
+function show(...lines) {
+  message.replaceChildren(...lines.map((line) => Object.assign(document.createElement('p'), { textContent: line })));
+  message.hidden = false;
+}
+const broken = () => show('Le jeu ne marche pas.', 'Rechargez la page.');
+addEventListener('error', broken);
+addEventListener('unhandledrejection', broken);
+
+async function load(file) {
+  const response = await fetch(file);
+  if (!response.ok) throw new Error(file + ' : ' + response.status);
+  return new Uint8Array(await response.arrayBuffer());
+}
+const [wasm, settings] = await Promise.all([load('jeu.wasm'), load('reglages.toml')]);
+const game = (await WebAssembly.instantiate(wasm, {})).instance.exports;
+game.__wasm_call_ctors?.();
+const settingsAt = game.blood_alloc(settings.length || 1, 16) >>> 0;
+new Uint8Array(game.memory.buffer, settingsAt, settings.length).set(settings);
+const out = game.blood_alloc(OUT_SIZE, 16) >>> 0;
+
+let handle = 0n;
+let drawing;
+let owed = 0;
+let view = { scale: 1, left: 0, top: 0 };
+// La cible de la souris ou du doigt, en virgule fixe ; `drag` retient d'où part le doigt.
+let target = null;
+let drag = null;
+const held = new Set();
+
+const call = (op, a = 0, b = 0) => game.hg(op, handle, a, b, settingsAt, settings.length, out, OUT_SIZE);
+
+function read() {
+  const length = Number(call(DRAW));
+  if (!length) throw new Error('dessin trop grand');
+  drawing = JSON.parse(new TextDecoder().decode(new Uint8Array(game.memory.buffer, out, length)));
+}
+
+function start(seed) {
+  handle = call(START, seed);
+  if (!handle) throw new Error('réglages refusés');
+  owed = 0;
+  target = drag = null;
+  message.hidden = true;
+  read();
+}
+const randomSeed = () => Math.floor(Math.random() * 2 ** 31);
+const restart = () => start(randomSeed());
+
+function action() {
+  if (held.size) {
+    let x = 0, y = 0;
+    for (const code of held) { x += KEYS[code][0]; y += KEYS[code][1]; }
+    return [Math.sign(x) * FAR, Math.sign(y) * FAR];
+  }
+  if (!target) return [0, 0];
+  const toward = (to, from) => Math.max(-FAR, Math.min(FAR, to - from));
+  return [toward(target.x, drawing.player_x), toward(target.y, drawing.player_y)];
+}
+
+function draw() {
+  const { width, height, color } = drawing.screen;
+  const ratio = devicePixelRatio || 1;
+  const [w, h] = [canvas.clientWidth, canvas.clientHeight];
+  if (canvas.width !== Math.round(w * ratio) || canvas.height !== Math.round(h * ratio)) {
+    canvas.width = Math.round(w * ratio);
+    canvas.height = Math.round(h * ratio);
+  }
+  const scale = Math.min(w / width, h / height);
+  view = { scale, left: (w - width * scale) / 2, top: (h - height * scale) / 2 };
+  context.setTransform(ratio, 0, 0, ratio, 0, 0);
+  context.clearRect(0, 0, w, h);
+  context.save();
+  context.translate(view.left, view.top);
+  context.scale(scale, scale);
+  context.beginPath();
+  context.rect(0, 0, width, height);
+  context.clip();
+  context.fillStyle = color;
+  context.fill();
+  for (const shape of drawing.shapes) {
+    context.fillStyle = shape.color;
+    context.beginPath();
+    context.arc(shape.x / ONE, shape.y / ONE, shape.radius / ONE, 0, 2 * Math.PI);
+    context.fill();
+  }
+  context.restore();
+}
+
+// Le point de l'écran du jeu sous le pointeur.
+const point = (event) => ({
+  x: Math.round((event.clientX - view.left) / view.scale * ONE),
+  y: Math.round((event.clientY - view.top) / view.scale * ONE),
+});
+
+// La souris mène à elle ; le doigt déplace d'autant qu'il glisse, sans cacher ce qu'il dirige.
+function aim(event) {
+  if (event.pointerType === 'mouse') {
+    target = point(event);
+  } else if (drag?.id === event.pointerId) {
+    const at = point(event);
+    target = { x: drag.player.x + at.x - drag.finger.x, y: drag.player.y + at.y - drag.finger.y };
+  }
+}
+addEventListener('pointerdown', (event) => {
+  if (drawing.over) restart();
+  // Le premier doigt garde la main.
+  if (event.pointerType !== 'mouse' && !drag) {
+    drag = { id: event.pointerId, finger: point(event), player: { x: drawing.player_x, y: drawing.player_y } };
+  }
+  aim(event);
+});
+addEventListener('pointermove', aim);
+for (const type of ['pointerup', 'pointercancel']) {
+  addEventListener(type, (event) => {
+    if (drag?.id === event.pointerId) target = drag = null;
+  });
+}
+addEventListener('contextmenu', (event) => event.preventDefault());
+addEventListener('keydown', (event) => {
+  if (drawing.over && !event.repeat && (event.code === 'Space' || event.code === 'Enter')) restart();
+  if (!KEYS[event.code] || event.ctrlKey || event.metaKey || event.altKey) return;
+  event.preventDefault();
+  held.add(event.code);
+  target = drag = null;
+});
+addEventListener('keyup', (event) => held.delete(event.code));
+addEventListener('blur', () => held.clear());
+
+// `?seed=N` rejoue la première partie de la graine N.
+const asked = Number.parseInt(new URLSearchParams(location.search).get('seed'), 10);
+start(asked >= 0 && asked < 2 ** 31 ? asked : randomSeed());
+
+let last = performance.now();
+requestAnimationFrame(function loop(now) {
+  const tick = 1000 / drawing.ticks_per_second;
+  owed = Math.min(owed + now - last, MAX_TICKS_PER_FRAME * tick);
+  last = now;
+  while (owed >= tick && !drawing.over) {
+    call(STEP, ...action());
+    read();
+    owed -= tick;
+  }
+  draw();
+  if (drawing.over && message.hidden) show('Partie terminée', 'Touchez, cliquez ou appuyez sur Espace pour rejouer.');
+  requestAnimationFrame(loop);
+});
+</script>
+"#

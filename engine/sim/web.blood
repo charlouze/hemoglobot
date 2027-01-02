@@ -1,0 +1,63 @@
+/// Jouer une partie pour la page : le programme WebAssembly d'un jeu exporte cette seule fonction.
+namespace sim
+
+@derive(std.Json)
+priv struct Drawing {
+    tick: u64
+    ticks_per_second: u32
+    over: bool
+    screen: Screen
+    player_x: i32
+    player_y: i32
+    shapes: Vec<Shape>
+}
+
+priv fn begin<S: std.Json + std.Storable, G: Game<S>>(game: G, seed: u64, settings_text: [u8]) -> u64 {
+    let text = std.text.from_utf8_slice(settings_text) catch { std.Malformed { .. } => return 0 }
+    let .Ok(settings) = read_settings(game.settings(), text) else { return 0 }
+    match std.hot.try_box_new<Playthrough<S>>(start(game, seed, settings)) {
+        .Ok(handle) => handle
+        .Err(_) => 0
+    }
+}
+
+pub const WEB_START: u32 = 0
+pub const WEB_STEP: u32 = 1
+pub const WEB_DRAW: u32 = 2
+pub const WEB_HASH: u32 = 3
+
+/// `op` : `WEB_START` commence la partie de graine `a` avec les réglages de `settings_text`, libère la précédente `h` et rend
+/// sa poignée (0 si elle est refusée) ; `WEB_STEP` avance d'un tick avec l'action `a`, `b` ; `WEB_DRAW` écrit dans `out`
+/// ce qu'il faut dessiner et rend sa longueur (0 si `out` est trop court) ; `WEB_HASH` rend le hash.
+pub fn web<S: std.Json + std.Storable, G: Game<S>>(game: G, op: u32, h: u64, a: i32, b: i32, settings_text: [u8], mut out: [u8]) -> u64 {
+    if op == WEB_START {
+        if h != 0 { let _ = std.hot.try_box_drop<Playthrough<S>>(h) }
+        return begin(game, a.to_u64(), settings_text)
+    }
+    if op == WEB_STEP {
+        let _ = std.hot.try_with_box_mut<Playthrough<S>, bool>(h) { mut playthrough =>
+            advance(game, mut playthrough, Action { x: a, y: b })
+            true
+        }
+        return 0
+    }
+    if op == WEB_HASH {
+        return std.hot.try_with_box<Playthrough<S>, u64>(h) { playthrough => hash(playthrough) } ?? 0
+    }
+    if op != WEB_DRAW { return 0 }
+    let text = std.hot.try_with_box<Playthrough<S>, str>(h) { playthrough =>
+        let (player_x, player_y) = game.player(playthrough.state)
+        std.json.encode(Drawing {
+            tick: playthrough.tick,
+            ticks_per_second: game.ticks_per_second(),
+            over: is_over(game, playthrough),
+            screen: game.screen(),
+            player_x,
+            player_y,
+            shapes: game.draw(playthrough.state),
+        })
+    } ?? ""
+    if text.len() > out.len() { return 0 }
+    for i in 0..text.len() { out[i] = text.byte(i) }
+    text.len()
+}

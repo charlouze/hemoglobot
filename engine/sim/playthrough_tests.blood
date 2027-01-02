@@ -28,6 +28,9 @@ impl Game<ProbeState> for Probe {
     }
     fn is_over(game: Probe, state: ProbeState, settings: Settings) -> bool { state.x >= 20 }
     fn objects(game: Probe, state: ProbeState) -> Vec<GameObject> { [] }
+    fn screen(game: Probe) -> Screen { Screen { width: 1, height: 1, color: "" } }
+    fn player(game: Probe, state: ProbeState) -> (i32, i32) { (0, 0) }
+    fn draw(game: Probe, state: ProbeState) -> Vec<Shape> { [] }
 }
 
 fn probe_settings() -> Settings {
@@ -104,6 +107,9 @@ impl Game<u64> for SlowProbe {
     fn step(game: SlowProbe, mut state: u64, action: Action, settings: Settings, mut random: Random, mut events: Events) {}
     fn is_over(game: SlowProbe, state: u64, settings: Settings) -> bool { false }
     fn objects(game: SlowProbe, state: u64) -> Vec<GameObject> { [] }
+    fn screen(game: SlowProbe) -> Screen { Screen { width: 1, height: 1, color: "" } }
+    fn player(game: SlowProbe, state: u64) -> (i32, i32) { (0, 0) }
+    fn draw(game: SlowProbe, state: u64) -> Vec<Shape> { [] }
 }
 
 test "a game picks its own frequency" {

@@ -339,3 +339,17 @@ test "every setting of Leuko is refused by its name when its value is invalid" {
         }
     }
 }
+
+test "every shape drawn names one of the objects, and every object is drawn" {
+    let p = begin_crowded(3)
+    for _ in 0..200 { sim.advance(LeukoGame {}, mut p, still()) }
+    let objects = LeukoGame {}.objects(p.state)
+    let shapes = LeukoGame {}.draw(p.state)
+    assert shapes.len() == objects.len()
+    for i in 0..shapes.len() {
+        assert shapes[i].object_id == objects[i].created_by.id
+        assert shapes[i].x == objects[i].x && shapes[i].y == objects[i].y
+        assert shapes[i].radius == (if objects[i].name == "Leuko" { RADIUS } else if objects[i].name == "microbe" { MICROBE_RADIUS } else { 4 * sim.ONE })
+    }
+    assert LeukoGame {}.player(p.state) == (p.state.leuko.x, p.state.leuko.y)
+}

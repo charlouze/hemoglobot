@@ -290,4 +290,22 @@ impl sim.Game<LeukoState> for LeukoGame {
         }
         objects
     }
+
+    fn screen(game: LeukoGame) -> sim.Screen { sim.Screen { width: WIDTH / sim.ONE, height: HEIGHT / sim.ONE, color: "#3d0b12" } }
+
+    fn player(game: LeukoGame, state: LeukoState) -> (i32, i32) { (state.leuko.x, state.leuko.y) }
+
+    fn draw(game: LeukoGame, state: LeukoState) -> Vec<sim.Shape> {
+        let shapes: Vec<sim.Shape> = []
+        for object in game.objects(state) {
+            let (radius, color) = match object.name {
+                "Leuko" => (RADIUS, "#f2f0e6")
+                "microbe" => (MICROBE_RADIUS, "#7bc043")
+                // Un tir : celui de Leuko monte, sa cause est Leuko.
+                _ => (4 * sim.ONE, if object.created_by.cause == (.Event { id: state.leuko.created_by.id }) { "#8fe3ff" } else { "#ffb000" })
+            }
+            shapes.push(sim.Shape { object_id: object.created_by.id, x: object.x, y: object.y, radius, color })
+        }
+        shapes
+    }
 }
