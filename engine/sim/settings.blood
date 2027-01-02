@@ -1,10 +1,12 @@
 /// Les réglages d'un jeu, lus d'un texte TOML.
 namespace sim
 
-/// Une borne décimale comme on l'écrit en TOML, sans `.0` superflu.
-priv fn shown(value: i32) -> str {
+/// Un décimal comme on l'écrit en TOML : sans `.0` superflu, ni les chiffres qu'ajoute la virgule fixe.
+fn shown(value: i32) -> str {
     if value % ONE == 0 { return "${value / ONE}" }
-    "${units(value)}"
+    // Quatre décimales : la virgule fixe, qui tronque, ne garde pas 1.1 exactement.
+    let rounded = (value.to_i64() * 10000 + ONE.to_i64() / 2) / ONE.to_i64()
+    "${rounded.to_f64() / 10000.0}"
 }
 
 priv fn expected(setting: Setting) -> str {

@@ -66,3 +66,9 @@ test "badly written TOML is an error that says where, never a crash" {
     for _ in 0..5000 { deep.push("[") }
     assert refusal(deep).starts_with("invalid_toml\n")
 }
+
+test "a decimal setting reads back as it was written" {
+    assert shown(to_fixed(1.1) ?? 0) == "1.1"
+    assert shown(to_fixed(0.5) ?? 0) == "0.5"
+    assert shown(to_fixed(10.0) ?? 0) == "10"
+}

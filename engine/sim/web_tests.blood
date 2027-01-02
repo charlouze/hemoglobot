@@ -20,7 +20,9 @@ impl Game<DotState> for Dot {
     }
     fn effects(game: Dot, state: DotState, event: Event) -> Vec<Effect> { [.Flash, .Shake] }
     fn is_over(game: Dot, state: DotState, settings: Settings) -> bool { state.ticks >= 3 }
-    fn objects(game: Dot, state: DotState) -> Vec<GameObject> { [] }
+    fn objects(game: Dot, state: DotState) -> Vec<GameObject> {
+        [GameObject { name: "point", x: state.x, y: 0, settings: ["dot.step"], created_by: Event { id: 7, tick: 0, kind: "arrivée", cause: .Start, object_id: 7 } }]
+    }
     fn screen(game: Dot) -> Screen { Screen { width: 10, height: 20, color: "black" } }
     fn player(game: Dot, state: DotState) -> (i32, i32) { (state.x, 0) }
     fn draw(game: Dot, state: DotState) -> Vec<Shape> { [Shape { object_id: 7, x: state.x, y: 0, radius: 1, color: "red" }] }
@@ -30,7 +32,7 @@ priv fn ask(op: u32, h: u64, a: i32, b: i32, text: str) -> (u64, str) {
     let out: Vec<u8> = Vec.filled(4096, 0u8)
     let settings_text = std.bytes.of_str(text)
     let n = web<DotState, Dot>(Dot {}, op, h, a, b, settings_text.view_of(), mut out.items.slice_mut(0, 4096))
-    if op != WEB_DRAW { return (n, "") }
+    if op != WEB_DRAW && op != WEB_OBJECTS { return (n, "") }
     (n, std.text.from_utf8(out.slice(0, n)) catch { std.Malformed { .. } => "illisible" })
 }
 
@@ -47,6 +49,12 @@ test "the page starts a playthrough, steps it, draws it and reads the same hash 
     let same = start(Dot {}, 5, settings)
     advance(Dot {}, mut same, Action { x: 3, y: 0 })
     assert ask(WEB_HASH, h, 0, 0, "").0 == hash(same)
+}
+
+test "the page reads each object with its name and the values of its settings" {
+    let (h, _) = ask(WEB_START, 0, 5, 0, "dot.step = 2")
+    let (_, objects) = ask(WEB_OBJECTS, h, 0, 0, "")
+    assert objects == "[{\"object_id\":7,\"name\":\"point\",\"settings\":[{\"path\":\"dot.step\",\"value\":\"2\"}]}]"
 }
 
 test "the page gets no playthrough from refused settings, and restarting frees the previous one" {

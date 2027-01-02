@@ -12,12 +12,16 @@ pub const INDEX: str = r#"<!doctype html>
   html, body { margin: 0; height: 100%; overflow: hidden; background: black; }
   * { touch-action: none; user-select: none; -webkit-user-select: none; }
   canvas { display: block; width: 100%; height: 100%; }
+  button { position: fixed; z-index: 2; top: .5em; right: .5em; min-width: 44px; min-height: 44px; padding: .25em .75em; border: 1px solid white;
+           border-radius: .5em; background: rgba(0, 0, 0, .6); color: white; font: 1rem system-ui, sans-serif; }
+  button[hidden] { display: none; }
   div { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
         padding: 1em; background: rgba(0, 0, 0, .6); color: white; font: 1.25rem system-ui, sans-serif; text-align: center; }
   div[hidden] { display: none; }
 </style>
 <canvas aria-label="Partie"></canvas>
 <div role="status" hidden></div>
+<button type="button">Pause</button>
 <script type="module">
 const ONE = 65536;
 // Bien plus loin que ce qu'un jeu parcourt en un tick : il borne lui-même à sa vitesse.
@@ -38,6 +42,7 @@ const KEYS = {
 const canvas = document.querySelector('canvas');
 const context = canvas.getContext('2d');
 const message = document.querySelector('div');
+const button = document.querySelector('button');
 
 function show(...lines) {
   message.replaceChildren(...lines.map((line) => Object.assign(document.createElement('p'), { textContent: line })));
@@ -75,6 +80,9 @@ let view = { scale: 1, left: 0, top: 0 };
 let target = null;
 let drag = null;
 const held = new Set();
+let paused = false;
+// La désignation, que seule la page de `hglob dev` ajoute à la pause.
+let designation = null;
 // Les effets en cours, tenus par la page seule : la simulation ne les connaît pas.
 const flashes = new Map();
 let explosions = [];
@@ -83,11 +91,16 @@ const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
 
 const call = (op, a = 0, b = 0) => game.hg(op, handle, a, b, settingsAt, settings.length, out, OUT_SIZE);
 
+// Ce que le module écrit en réponse à `op`.
+function ask(op) {
+  const length = Number(call(op));
+  if (!length) throw new Error('réponse du jeu trop grande');
+  return JSON.parse(new TextDecoder().decode(new Uint8Array(game.memory.buffer, out, length)));
+}
+
 function read() {
-  const length = Number(call(DRAW));
-  if (!length) throw new Error('dessin trop grand');
   const before = drawing?.shapes ?? [];
-  drawing = JSON.parse(new TextDecoder().decode(new Uint8Array(game.memory.buffer, out, length)));
+  drawing = ask(DRAW);
   const now = performance.now();
   for (const { object_id, kind } of drawing.effects) {
     if (kind === 'Flash') flashes.set(object_id, now + FLASH);
@@ -101,11 +114,20 @@ function read() {
   }
 }
 
+// En pause, aucun tick : la partie ne change pas. Elle oublie les touches et le doigt tenus.
+function pause(on) {
+  paused = on;
+  held.clear();
+  target = drag = null;
+  button.textContent = on ? 'Reprendre' : 'Pause';
+  if (!on) designation?.resume();
+}
+
 function start(seed) {
   handle = call(START, seed);
   if (!handle) throw new Error('réglages refusés');
   owed = 0;
-  target = drag = null;
+  pause(false);
   message.hidden = true;
   // Les numéros d'objet repartent de zéro : rien de la partie précédente ne doit rester.
   drawing = undefined;
@@ -176,6 +198,7 @@ function draw(now) {
     disc(x, y, radius * (2 - remaining), '#ffd27a');
     context.globalAlpha = 1;
   }
+  designation?.draw();
   context.restore();
 }
 
@@ -187,6 +210,7 @@ const point = (event) => ({
 
 // La souris mène à elle ; le doigt déplace d'autant qu'il glisse, sans cacher ce qu'il dirige.
 function aim(event) {
+  if (paused) return;
   if (event.pointerType === 'mouse') {
     target = point(event);
   } else if (drag?.id === event.pointerId) {
@@ -196,6 +220,7 @@ function aim(event) {
 }
 addEventListener('pointerdown', (event) => {
   if (drawing.over) restart();
+  if (paused) return designation?.tap(event);
   // Le premier doigt garde la main.
   if (event.pointerType !== 'mouse' && !drag) {
     drag = { id: event.pointerId, finger: point(event), player: { x: drawing.player_x, y: drawing.player_y } };
@@ -211,28 +236,41 @@ for (const type of ['pointerup', 'pointercancel']) {
 addEventListener('contextmenu', (event) => event.preventDefault());
 addEventListener('keydown', (event) => {
   if (drawing.over && !event.repeat && (event.code === 'Space' || event.code === 'Enter')) restart();
-  if (!KEYS[event.code] || event.ctrlKey || event.metaKey || event.altKey) return;
+  if (event.ctrlKey || event.metaKey || event.altKey) return;
+  if ((event.code === 'KeyP' || event.code === 'Escape') && !event.repeat && !drawing.over) pause(!paused);
+  if (!KEYS[event.code]) return;
   event.preventDefault();
   held.add(event.code);
   target = drag = null;
 });
 addEventListener('keyup', (event) => held.delete(event.code));
 addEventListener('blur', () => held.clear());
+// La partie attend qu'on la reprenne : revenir sur la page ne suffit pas.
+document.addEventListener('visibilitychange', () => { if (document.hidden && !drawing.over) pause(true); });
+// À l'appui : un navigateur ne donne pas de `click` à un second doigt, quand le premier dirige.
+button.addEventListener('pointerdown', (event) => {
+  event.stopPropagation();
+  pause(!paused);
+});
+// `detail` vaut 0 quand le clavier active le bouton, sans appui.
+button.addEventListener('click', (event) => { if (!event.detail) pause(!paused); });
 
 // `?seed=N` rejoue la première partie de la graine N.
 const asked = Number.parseInt(new URLSearchParams(location.search).get('seed'), 10);
 start(asked >= 0 && asked < 2 ** 31 ? asked : randomSeed());
+if (document.hidden) pause(true);
 
 let last = performance.now();
 requestAnimationFrame(function loop(now) {
   const tick = 1000 / drawing.ticks_per_second;
-  owed = Math.min(owed + now - last, MAX_TICKS_PER_FRAME * tick);
+  owed = paused ? 0 : Math.min(owed + now - last, MAX_TICKS_PER_FRAME * tick);
   last = now;
   while (owed >= tick && !drawing.over) {
     call(STEP, ...action());
     read();
     owed -= tick;
   }
+  button.hidden = drawing.over;
   draw(performance.now());
   if (drawing.over && message.hidden) show('Partie terminée', 'Touchez, cliquez ou appuyez sur Espace pour rejouer.');
   requestAnimationFrame(loop);
@@ -248,6 +286,7 @@ window.applySettings = (text) => {
   copySettings(new TextEncoder().encode(text));
   // Le tick suivant relit le dessin : le relire ici rejouerait les effets du dernier.
   call(SETTINGS);
+  designation?.refresh();
 };
 if (window.news) window.applySettings(window.news.settings_text);
 "#
@@ -258,7 +297,7 @@ pub const DEV_NEWS: str = r#"<script type="module">
 const banner = document.body.appendChild(document.createElement('pre'));
 banner.setAttribute('role', 'alert');
 banner.hidden = true;
-banner.style.cssText = 'position: fixed; top: 0; left: 0; right: 0; margin: 0; padding: 1em; white-space: pre-wrap; '
+banner.style.cssText = 'position: fixed; top: 0; left: 0; right: 0; margin: 0; padding: 1em 8em 1em 1em; white-space: pre-wrap; z-index: 1; '
   + 'background: #ffd7d7; color: #5c0000; font: 1rem system-ui, sans-serif; pointer-events: none;';
 new EventSource('nouvelles').onmessage = (event) => {
   const news = JSON.parse(event.data);
@@ -269,4 +308,76 @@ new EventSource('nouvelles').onmessage = (event) => {
   window.applySettings?.(news.settings_text);
 };
 </script>
+"#
+
+// Dans une partie en pause, toucher un objet le marque et montre son nom et ses réglages, sans les modifier.
+pub const DEV_DESIGNATION: str = r#"
+// L’opération `WEB_OBJECTS` de `sim.web`.
+const OBJECTS = 5;
+// La marge autour d'un objet, en points d'écran : un doigt vise moins bien qu'une souris.
+const MOUSE_SLACK = 6, FINGER_SLACK = 22;
+// En deçà, en points d'écran, c'est toucher encore au même endroit.
+const SAME_SPOT = 8;
+const panel = document.body.appendChild(document.createElement('aside'));
+panel.setAttribute('aria-live', 'polite');
+// Les touchers la traversent : un objet caché dessous reste à portée.
+panel.style.cssText = 'position: fixed; left: .5em; right: .5em; margin: auto; width: fit-content; padding: .5em 1em; pointer-events: none;'
+  + 'border-radius: .5em; background: rgba(0, 0, 0, .8); color: white; font: 1rem system-ui, sans-serif; white-space: pre-line;';
+panel.hidden = true;
+let designated = null;
+let tapped = null;
+
+// Écrit dans le panneau l'objet désigné, tel que la partie le donne maintenant.
+function describe(id) {
+  designated = ask(OBJECTS).find((object) => object.object_id === id) ?? null;
+  panel.hidden = !designated;
+  if (!designated) return;
+  panel.textContent = [designated.name, ...designated.settings.map((setting) => setting.path + ' = ' + setting.value)].join('\n');
+}
+
+designation = {
+  tap(event) {
+    const at = point(event);
+    const slack = (event.pointerType === 'mouse' ? MOUSE_SLACK : FINGER_SLACK) / view.scale * ONE;
+    const gap = (shape) => Math.max(0, Math.hypot(shape.x - at.x, shape.y - at.y) - shape.radius);
+    // Sous le pointeur d'abord, le plus petit en tête ; puis les voisins, le plus proche en tête.
+    // Un objet encore hors de l'écran ne se voit pas.
+    const { width, height } = drawing.screen;
+    const seen = (shape) => shape.x + shape.radius > 0 && shape.x - shape.radius < width * ONE
+      && shape.y + shape.radius > 0 && shape.y - shape.radius < height * ONE;
+    const near = drawing.shapes.filter((shape) => seen(shape) && gap(shape) <= slack).sort((a, b) => gap(a) - gap(b) || a.radius - b.radius);
+    // Toucher encore au même endroit passe au suivant : un objet entièrement recouvert se désigne aussi.
+    const again = tapped && Math.hypot(at.x - tapped.x, at.y - tapped.y) <= SAME_SPOT / view.scale * ONE;
+    const next = again ? near.findIndex((shape) => shape.object_id === designated?.object_id) + 1 : 0;
+    const shape = near[next % near.length];
+    tapped = at;
+    if (!shape) {
+      designated = null;
+      panel.hidden = true;
+      return;
+    }
+    describe(shape.object_id);
+    // Le panneau se tient dans la moitié que l'objet laisse libre.
+    const low = shape.y / ONE > drawing.screen.height / 2;
+    panel.style.top = low ? '4em' : 'auto';
+    panel.style.bottom = low ? 'auto' : '1em';
+  },
+  draw() {
+    const shape = designated && drawing.shapes.find((each) => each.object_id === designated.object_id);
+    if (!shape) return;
+    context.strokeStyle = 'white';
+    context.lineWidth = 2 / view.scale;
+    context.beginPath();
+    context.arc(shape.x / ONE, shape.y / ONE, shape.radius / ONE + 5 / view.scale, 0, 2 * Math.PI);
+    context.stroke();
+  },
+  // Les réglages ont changé pendant la pause.
+  refresh() {
+    if (designated) describe(designated.object_id);
+  },
+  resume() {
+    designated = tapped = null;
+    panel.hidden = true;
+  },
+};
 "#

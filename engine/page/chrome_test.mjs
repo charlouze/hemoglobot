@@ -162,6 +162,57 @@ test('the mouse leads Leuko to where it points', async () => {
   await assertSameHash();
 });
 
+// Avant les autres tests au doigt : après eux, Chrome sans tête ne livre plus les touchers simulés à ce test.
+test('under hglob dev, a click or a finger designates an object of the paused playthrough', async () => {
+  await mkdir(join(dir, 'config', 'hglob'), { recursive: true });
+  await writeFile(join(dir, 'config', 'hglob', 'config.toml'), 'port = 47921\n');
+  const server = await dev();
+  await send('Page.navigate', { url: `${server.links[0]}?seed=1` });
+  // Le premier microbe est alors bien visible.
+  await until('window.probe?.drawing?.tick > 100');
+  await press('KeyP', 80);
+  const hash = await evaluate('probe.hash()');
+  const leuko = await player();
+
+  await click(await onScreen(leuko.x, leuko.y));
+  assert.equal(await panel(), 'Leuko\nleuko.vitesse = 5\nleuko.cadence = 8\nleuko.vie = 3');
+  // Un tir, petit, qui part du bord de Leuko et le recouvre en partie.
+  const shots = await evaluate('probe.drawing.shapes.filter((s) => s.radius === 4 * 65536 && s.color === "#8fe3ff").map((s) => ({ x: s.x / 65536, y: s.y / 65536 }))');
+  const shot = shots.sort((a, b) => Math.abs(a.y - leuko.y) - Math.abs(b.y - leuko.y))[0];
+  await click(await onScreen(shot.x, shot.y));
+  assert.equal(await panel(), 'tir\ntir.vitesse = 10');
+  await click(await onScreen(5, 300));
+  assert.equal(await panel(), null, 'un endroit vide');
+
+  await send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 3, mobile: true });
+  await send('Emulation.setTouchEmulationEnabled', { enabled: true });
+  await sleep(100);
+  const microbe = await evaluate('(({ x, y }) => ({ x: x / 65536, y: y / 65536 }))(probe.drawing.shapes.find((s) => s.color === "#7bc043"))');
+  // À côté du microbe, à la portée d'un doigt.
+  const near = await onScreen(microbe.x + 20, microbe.y);
+  await touch('touchStart', { x: near.x, y: near.y });
+  await touch('touchEnd');
+  assert.match(await panel(), /^microbe\nmicrobe\.vitesse = 1\.5\n/);
+  assert.equal(await evaluate('probe.hash()'), hash, 'désigner ne change pas la partie');
+
+  // Un second doigt reprend et met en pause pendant que le premier reste posé.
+  const button = await pauseButton();
+  const first = { x: 100, y: 600, id: 1 };
+  await touch('touchStart', first);
+  await touch('touchStart', first, { ...button, id: 2 });
+  await touch('touchEnd', { ...button, id: 2 });
+  assert.equal(await paused(), false, 'le second doigt reprend');
+  await touch('touchStart', first, { ...button, id: 3 });
+  await touch('touchEnd', { ...button, id: 3 });
+  assert.equal(await paused(), true);
+  await touch('touchEnd');
+  await press('Escape', 27);
+  assert.equal(await panel(), null, 'reprendre efface la désignation');
+  await send('Emulation.setTouchEmulationEnabled', { enabled: false });
+  await send('Emulation.clearDeviceMetricsOverride');
+  await server.stop();
+});
+
 test('a finger drags Leuko by as much as it slides, from anywhere', async () => {
   await send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 3, mobile: true });
   await send('Emulation.setTouchEmulationEnabled', { enabled: true });
@@ -274,6 +325,50 @@ test('a slow machine slows the playthrough down and skips no tick', async () => 
   assert.ok(ticks <= 4 * frames && ticks < 60, JSON.stringify({ ticks, frames }));
   await assertSameHash();
   assert.deepEqual(errors, []);
+});
+
+const paused = () => evaluate('document.querySelector("button").textContent === "Reprendre"');
+const panel = () => evaluate('(() => { const p = document.querySelector("aside"); return p && !p.hidden ? p.textContent : null; })()');
+async function click(at) {
+  await mouse('mousePressed', at);
+  await mouse('mouseReleased', at);
+}
+const pauseButton = () => evaluate('(() => { const r = document.querySelector("button").getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()');
+async function press(code, keyCode) {
+  await key('keyDown', code, keyCode);
+  await key('keyUp', code, keyCode);
+}
+
+test('the published game pauses and resumes without touching the playthrough, and designates nothing', async () => {
+  await open('seed=5');
+  await click(await pauseButton());
+  assert.equal(await paused(), true);
+  const held = await evaluate('({ hash: probe.hash(), ticks: probe.actions.length })');
+  await key('keyDown', 'ArrowLeft', 37);
+  await sleep(300);
+  await key('keyUp', 'ArrowLeft', 37);
+  const leuko = await player();
+  await click(await onScreen(leuko.x, leuko.y));
+  assert.equal(await panel(), null);
+  assert.deepEqual(await evaluate('({ hash: probe.hash(), ticks: probe.actions.length })'), held);
+  await press('Escape', 27);
+  await until(`probe.actions.length > ${held.ticks}`);
+  await assertSameHash();
+});
+
+test('a playthrough pauses when its page leaves the screen, until the player resumes it', async () => {
+  await open('seed=6');
+  const { targetId } = await send('Target.createTarget', { url: 'about:blank' });
+  await until('document.hidden');
+  await send('Target.closeTarget', { targetId });
+  await send('Page.bringToFront');
+  await until('!document.hidden');
+  const ticks = await evaluate('probe.actions.length');
+  await sleep(500);
+  assert.equal(await paused(), true);
+  assert.equal(await evaluate('probe.actions.length'), ticks);
+  await click(await pauseButton());
+  await until(`probe.actions.length > ${ticks}`);
 });
 
 // `hglob dev` avec la configuration de machine de `dir`, jamais celle de l'humain.
@@ -393,6 +488,15 @@ test('under hglob dev, the running playthrough follows the settings, and the pag
   await sleep(100);
   assert.equal(await microbeSpeed(), 2);
   assert.equal(await evaluate('probe.starts'), 1, 'sans relancer la partie');
+
+  // Le panneau d'un objet désigné suit aussi, la partie restant en pause.
+  await press('KeyP', 80);
+  const microbe = await evaluate('(({ x, y }) => ({ x: x / 65536, y: y / 65536 }))(probe.drawing.shapes.find((s) => s.color === "#7bc043" && s.y > 0))');
+  await click(await onScreen(microbe.x, microbe.y));
+  assert.match(await panel(), /microbe\.vitesse = 2\n/);
+  await withSpeed('3.5');
+  await until('document.querySelector("aside").textContent.includes("microbe.vitesse = 3.5")');
+  await press('KeyP', 80);
 
   await evaluate('window.before = true');
   await server.stop();

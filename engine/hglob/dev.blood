@@ -177,7 +177,7 @@ priv layer DevServer(files: Files, watched: view std.sync.Mutex<SettingsState>):
 
 /// La page du jeu publié, plus ce que seul `hglob dev` lui donne.
 priv fn dev_page(launch: str) -> str {
-    page.INDEX.replace("</script>", "${page.DEV_APPLY}</script>\n${page.DEV_NEWS.replace("LAUNCH", launch)}")
+    page.INDEX.replace("</script>", "${page.DEV_APPLY}${page.DEV_DESIGNATION}</script>\n${page.DEV_NEWS.replace("LAUNCH", launch)}")
 }
 
 /// Relit les réglages du jeu et dit aux pages ce qui a changé.

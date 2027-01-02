@@ -24,6 +24,8 @@ Une partie avance par ticks de durée fixe. Chaque jeu choisit leur fréquence, 
 
 Seul l'affichage s'adapte à la machine. Une machine trop lente ralentit la partie et ne saute aucun tick.
 
+Une partie se met en pause quand sa page quitte l'écran, et attend que le joueur la reprenne.
+
 Chaque objet donne son nom, les réglages qui le gouvernent et l'événement qui l'a créé. Chaque événement donne sa cause : un autre événement, une action ou le début de la partie.
 
 ## Réglages

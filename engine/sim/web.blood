@@ -20,6 +20,41 @@ priv struct Drawing {
     effects: Vec<ObjectEffect>
 }
 
+/// Un objet et les valeurs de ses réglages, écrites comme dans le fichier.
+@derive(std.Json)
+priv struct DescribedObject {
+    object_id: u64
+    name: str
+    settings: Vec<SettingValue>
+}
+
+@derive(std.Json)
+priv struct SettingValue {
+    path: str
+    value: str
+}
+
+priv fn describe<S, G: Game<S>>(game: G, playthrough: Playthrough<S>) -> Vec<DescribedObject> {
+    let declared = game.settings()
+    let described: Vec<DescribedObject> = []
+    for object in game.objects(playthrough.state) {
+        let values: Vec<SettingValue> = []
+        for path in object.settings {
+            let value = playthrough.settings.get(path)
+            let decimal = declared.any { setting => setting.path == path && setting.kind is .Decimal }
+            values.push(SettingValue { path: path.clone(), value: if decimal { shown(value) } else { "$value" } })
+        }
+        described.push(DescribedObject { object_id: object.created_by.id, name: object.name.clone(), settings: values })
+    }
+    described
+}
+
+priv fn write(text: str, mut out: [u8]) -> u64 {
+    if text.len() > out.len() { return 0 }
+    for i in 0..text.len() { out[i] = text.byte(i) }
+    text.len()
+}
+
 priv fn begin<S: std.Json + std.Storable, G: Game<S>>(game: G, seed: u64, settings_text: [u8]) -> u64 {
     let text = std.text.from_utf8_slice(settings_text) catch { std.Malformed { .. } => return 0 }
     let .Ok(settings) = read_settings(game.settings(), text) else { return 0 }
@@ -34,11 +69,13 @@ pub const WEB_STEP: u32 = 1
 pub const WEB_DRAW: u32 = 2
 pub const WEB_HASH: u32 = 3
 pub const WEB_SETTINGS: u32 = 4
+pub const WEB_OBJECTS: u32 = 5
 
 /// `op` : `WEB_START` commence la partie de graine `a` avec les réglages de `settings_text`, libère la précédente `h` et rend
 /// sa poignée (0 si elle est refusée) ; `WEB_STEP` avance d'un tick avec l'action `a`, `b` ; `WEB_DRAW` écrit dans `out`
 /// ce qu'il faut dessiner et rend sa longueur (0 si `out` est trop court) ; `WEB_HASH` rend le hash ; `WEB_SETTINGS`
-/// donne à la partie les réglages de `settings_text` et rend 1, ou 0 si elle est finie ou s'ils sont refusés.
+/// donne à la partie les réglages de `settings_text` et rend 1, ou 0 si elle est finie ou s'ils sont refusés ;
+/// `WEB_OBJECTS` écrit dans `out`, comme `WEB_DRAW`, les objets et les valeurs de leurs réglages.
 pub fn web<S: std.Json + std.Storable, G: Game<S>>(game: G, op: u32, h: u64, a: i32, b: i32, settings_text: [u8], mut out: [u8]) -> u64 {
     if op == WEB_START {
         if h != 0 { let _ = std.hot.try_box_drop<Playthrough<S>>(h) }
@@ -65,6 +102,10 @@ pub fn web<S: std.Json + std.Storable, G: Game<S>>(game: G, op: u32, h: u64, a: 
     if op == WEB_HASH {
         return std.hot.try_with_box<Playthrough<S>, u64>(h) { playthrough => hash(playthrough) } ?? 0
     }
+    if op == WEB_OBJECTS {
+        let text = std.hot.try_with_box<Playthrough<S>, str>(h) { playthrough => std.json.encode(describe(game, playthrough)) } ?? ""
+        return write(text, mut out)
+    }
     if op != WEB_DRAW { return 0 }
     let text = std.hot.try_with_box<Playthrough<S>, str>(h) { playthrough =>
         let (player_x, player_y) = game.player(playthrough.state)
@@ -83,7 +124,5 @@ pub fn web<S: std.Json + std.Storable, G: Game<S>>(game: G, op: u32, h: u64, a: 
             effects,
         })
     } ?? ""
-    if text.len() > out.len() { return 0 }
-    for i in 0..text.len() { out[i] = text.byte(i) }
-    text.len()
+    write(text, mut out)
 }
