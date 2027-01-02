@@ -13,3 +13,7 @@ Leuko perd un point de vie quand un tir de microbe ou un microbe le touche. À z
 ## Microbes
 
 Les microbes descendent l'artère depuis le haut de l'écran et tirent sur Leuko. Un microbe perd un point de vie à chaque tir de Leuko qui le touche, et disparaît à zéro.
+
+## Publication
+
+Le jeu publié sur GitHub Pages est celui de la branche `main`.
