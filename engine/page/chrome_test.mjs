@@ -50,7 +50,10 @@ window.painted = { fills: new Set(), places: new Set(), texts: new Set() };
 const { fill, fillText, translate } = CanvasRenderingContext2D.prototype;
 CanvasRenderingContext2D.prototype.fill = function (...args) { painted.fills.add(this.fillStyle); return fill.apply(this, args); };
 CanvasRenderingContext2D.prototype.fillText = function (text, ...args) { painted.texts.add(text); return fillText.call(this, text, ...args); };
-CanvasRenderingContext2D.prototype.translate = function (x, y) { painted.places.add(x + ' ' + y); return translate.call(this, x, y); };
+CanvasRenderingContext2D.prototype.translate = function (x, y) { painted.places.add(x + ' ' + y); painted.at = { x, y }; return translate.call(this, x, y); };
+// La dernière mise en place du jeu dans le canevas, qui couvre la page depuis son coin : sans secousse, \`translate\` puis \`scale\`.
+const { scale } = CanvasRenderingContext2D.prototype;
+CanvasRenderingContext2D.prototype.scale = function (x, y) { painted.view = { left: painted.at.x, top: painted.at.y, scale: x }; return scale.call(this, x, y); };
 // Une machine lente : une image toutes les 200 ms.
 if (location.search.includes('slow')) {
   window.requestAnimationFrame = (draw) => setTimeout(() => { if (window.probe) window.probe.frames += 1; draw(performance.now()); }, 200);
@@ -188,10 +191,33 @@ test('the mouse leads Leuko to where it points', async () => {
   await assertSameHash();
 });
 
+// Un téléphone qu'on touche, jusqu'à la fin du test, échec compris.
+async function phone(t, width, height) {
+  t.after(desktop);
+  await send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 3, mobile: true });
+  await send('Emulation.setTouchEmulationEnabled', { enabled: true });
+}
+async function desktop() {
+  await send('Emulation.setTouchEmulationEnabled', { enabled: false });
+  await send('Emulation.clearDeviceMetricsOverride');
+}
+const gameSettings = () => readFile(join(ROOT, GAME, 'reglages.toml'), 'utf8');
+// Le site publié sert `text` jusqu'à la fin du test.
+function serve(t, text) {
+  settings = text;
+  t.after(() => { settings = undefined; });
+}
+// Les réglages `text`, avec un Leuko que la durée d'un test n'use pas.
+const immortal = (text) => text.replace(/^vie = 3 +#.*$/m, 'vie = 100');
+// La configuration de machine `name`, sur un port libre : jamais celle de l'humain.
+async function machineConfig(name) {
+  await mkdir(join(dir, name, 'hglob'), { recursive: true });
+  await writeFile(join(dir, name, 'hglob', 'config.toml'), `port = ${await freePort()}\n`);
+}
+
 // Avant les autres tests au doigt : après eux, Chrome sans tête ne livre plus les touchers simulés à ce test.
-test('under hglob dev, a click or a finger designates an object of the paused playthrough', async () => {
-  await mkdir(join(dir, 'config', 'hglob'), { recursive: true });
-  await writeFile(join(dir, 'config', 'hglob', 'config.toml'), 'port = 47921\n');
+test('under hglob dev, a click or a finger designates an object of the paused playthrough', async (t) => {
+  await machineConfig('config');
   const server = await dev();
   await send('Page.navigate', { url: `${server.links[0]}?seed=1` });
   // Le premier microbe est alors bien visible.
@@ -210,8 +236,7 @@ test('under hglob dev, a click or a finger designates an object of the paused pl
   await click(await onScreen(5, 300));
   assert.equal(await panel(), null, 'un endroit vide');
 
-  await send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 3, mobile: true });
-  await send('Emulation.setTouchEmulationEnabled', { enabled: true });
+  await phone(t, 390, 844);
   await sleep(100);
   const microbe = await evaluate('(({ x, y }) => ({ x: x / 65536, y: y / 65536 }))(probe.drawing.shapes.find((s) => s.color === "#7bc043"))');
   // À côté du microbe, à la portée d'un doigt.
@@ -234,14 +259,11 @@ test('under hglob dev, a click or a finger designates an object of the paused pl
   await touch('touchEnd');
   await press('Escape', 27);
   assert.equal(await panel(), null, 'reprendre efface la désignation');
-  await send('Emulation.setTouchEmulationEnabled', { enabled: false });
-  await send('Emulation.clearDeviceMetricsOverride');
   await server.stop();
 });
 
-test('a finger drags Leuko by as much as it slides, from anywhere', async () => {
-  await send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 3, mobile: true });
-  await send('Emulation.setTouchEmulationEnabled', { enabled: true });
+test('a finger drags Leuko by as much as it slides, from anywhere', async (t) => {
+  await phone(t, 390, 844);
   await open('seed=3');
   const start = await player();
   const from = await onScreen(300, 200);
@@ -252,12 +274,10 @@ test('a finger drags Leuko by as much as it slides, from anywhere', async () => 
   const end = await player();
   assert.ok(Math.abs(end.x - (start.x - 60)) < 2 && Math.abs(end.y - (start.y - 40)) < 2, JSON.stringify({ start, end }));
   await assertSameHash();
-  await send('Emulation.setTouchEmulationEnabled', { enabled: false });
-  await send('Emulation.clearDeviceMetricsOverride');
 });
 
-test('at zero life the playthrough is over, and one gesture starts another', async () => {
-  settings = (await readFile(join(ROOT, GAME, 'reglages.toml'), 'utf8')).replace(/^vie = 3 /m, 'vie = 1 ');
+test('at zero life the playthrough is over, and one gesture starts another', async (t) => {
+  serve(t, (await gameSettings()).replace(/^vie = 3 /m, 'vie = 1 '));
   await open('seed=1');
   await until('probe.drawing.over && !document.querySelector("div").hidden', 30000);
   const over = await evaluate('probe.actions.length');
@@ -270,13 +290,11 @@ test('at zero life the playthrough is over, and one gesture starts another', asy
   await mouse('mousePressed', { x: 10, y: 10 });
   await mouse('mouseReleased', { x: 10, y: 10 });
   await until('probe.starts === 3 && !probe.drawing.over');
-  settings = undefined;
 });
 
-test('the finger that starts a new playthrough leads Leuko at once, and a second finger does not take over', async () => {
-  await send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 3, mobile: true });
-  await send('Emulation.setTouchEmulationEnabled', { enabled: true });
-  settings = (await readFile(join(ROOT, GAME, 'reglages.toml'), 'utf8')).replace(/^vie = 3 /m, 'vie = 1 ');
+test('the finger that starts a new playthrough leads Leuko at once, and a second finger does not take over', async (t) => {
+  await phone(t, 390, 844);
+  serve(t, (await gameSettings()).replace(/^vie = 3 /m, 'vie = 1 '));
   await open('seed=1');
   await until('probe.drawing.over && !document.querySelector("div").hidden', 30000);
   const from = await onScreen(300, 300);
@@ -294,14 +312,11 @@ test('the finger that starts a new playthrough leads Leuko at once, and a second
   const end = await player();
   await touch('touchEnd');
   assert.ok(Math.abs(end.x - (start.x - 60)) < 2, JSON.stringify({ start, end }));
-  settings = undefined;
-  await send('Emulation.setTouchEmulationEnabled', { enabled: false });
-  await send('Emulation.clearDeviceMetricsOverride');
 });
 
-test('hits flash, destructions explode and a hit on Leuko shakes the screen, unless motion is reduced', async () => {
-  settings = (await readFile(join(ROOT, GAME, 'reglages.toml'), 'utf8'))
-    .replace(/^vie = 3(?= .*tirs)/m, 'vie = 1').replace(/^intervalle = 60 /m, 'intervalle = 20 ');
+test('hits flash, destructions explode and a hit on Leuko shakes the screen, unless motion is reduced', async (t) => {
+  serve(t, (await gameSettings()).replace(/^vie = 3(?= .*tirs)/m, 'vie = 1').replace(/^intervalle = 60 /m, 'intervalle = 20 '));
+  t.after(() => send('Emulation.setEmulatedMedia', { features: [] }));
   const copy = await copyWith('effects', settings);
   for (const motion of ['no-preference', 'reduce']) {
     await send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: motion }] });
@@ -316,8 +331,6 @@ test('hits flash, destructions explode and a hit on Leuko shakes the screen, unl
     // `hglob run` n'a pas d'effets : la partie est la même.
     await assertSameHash(copy);
   }
-  await send('Emulation.setEmulatedMedia', { features: [] });
-  settings = undefined;
 });
 
 test('a page that cannot load its game says so', async () => {
@@ -536,13 +549,12 @@ const microbeSpeed = () => evaluate(`(async () => {
 
 test('under hglob dev, the running playthrough follows the settings, and the page a relaunch', async () => {
   assert.doesNotMatch(await readFile(join(ROOT, site, 'index.html'), 'utf8'), /EventSource|window\.applySettings/, 'rien de tel dans le jeu publié');
-  const original = (await readFile(join(ROOT, GAME, 'reglages.toml'), 'utf8')).replace(/^vie = 3 +#.*$/m, 'vie = 100');
+  const original = immortal(await gameSettings());
   const copy = await copyWith('live', original);
   const file = join(copy, GAME, 'reglages.toml');
   const withSpeed = (speed) => writeFile(file, original.replace(/^vitesse = 1\.5 /m, `vitesse = ${speed} `));
   await withSpeed('1.5');
-  await mkdir(join(dir, 'live-config', 'hglob'), { recursive: true });
-  await writeFile(join(dir, 'live-config', 'hglob', 'config.toml'), `port = ${await freePort()}\n`);
+  await machineConfig('live-config');
   let server = await dev(copy, 'live-config');
   const [link] = server.links;
   await send('Page.navigate', { url: `${link}?seed=1&hashes` });
@@ -592,8 +604,7 @@ test('a game hglob new creates runs, builds and plays as it is', async () => {
   assert.equal(json('run', 'games/essai', '--seed', '1', '--ticks', '60').ticks, 60);
   assert.ok((await stat(join(copy, json('build', 'games/essai').site, 'jeu.wasm'))).size > 0);
 
-  await mkdir(join(dir, 'new-config', 'hglob'), { recursive: true });
-  await writeFile(join(dir, 'new-config', 'hglob', 'config.toml'), `port = ${await freePort()}\n`);
+  await machineConfig('new-config');
   const server = await dev(copy, 'new-config', 'games/essai');
   await send('Page.navigate', { url: `${server.links[0]}?seed=5` });
   await until('location.search === "?seed=5" && window.probe?.drawing?.tick > 0');
@@ -636,11 +647,10 @@ const state = () => evaluate('({ hash: probe.hash(), tick: probe.drawing.tick })
 
 test('the whole loop: a request, versions played from the same moment, then one kept', async () => {
   assert.doesNotMatch(await readFile(join(ROOT, site, 'index.html'), 'utf8'), /demandes|createElement\('form'\)/, 'rien de la boucle dans le jeu publié');
-  const original = (await readFile(join(ROOT, GAME, 'reglages.toml'), 'utf8')).replace(/^vie = 3(?= .*tirs)/m, 'vie = 1').replace(/^vie = 3 +#.*$/m, 'vie = 100');
+  const original = immortal((await gameSettings()).replace(/^vie = 3(?= .*tirs)/m, 'vie = 1'));
   const copy = await copyWith('loop', original);
   const file = join(copy, GAME, 'reglages.toml');
-  await mkdir(join(dir, 'loop-config', 'hglob'), { recursive: true });
-  await writeFile(join(dir, 'loop-config', 'hglob', 'config.toml'), `port = ${await freePort()}\n`);
+  await machineConfig('loop-config');
 
   // Avant tout lancement.
   for (const args of [['wait'], ['send', '1', '[]']]) {
@@ -754,14 +764,14 @@ const versionsShown = () => evaluate(`[...probe.versions].map((h) => {
   return { tick, x: player_x / 65536, y: player_y / 65536, action: probe.lastActions.get(h) };
 })`);
 
-test('the versions play all at once with the same actions, or one alone, and either way one can be kept', async () => {
-  const original = (await readFile(join(ROOT, GAME, 'reglages.toml'), 'utf8')).replace(/^vie = 3 +#.*$/m, 'vie = 100');
+test('the versions play all at once with the same actions, or one alone, and either way one can be kept', async (t) => {
+  const original = immortal(await gameSettings());
   const copy = await copyWith('together', original);
   const file = join(copy, GAME, 'reglages.toml');
-  await mkdir(join(dir, 'together-config', 'hglob'), { recursive: true });
-  await writeFile(join(dir, 'together-config', 'hglob', 'config.toml'), `port = ${await freePort()}\n`);
+  await machineConfig('together-config');
   const server = await dev(copy, 'together-config');
   // Un écran d'ordinateur : après les tests au doigt, la fenêtre sans tête compterait pour un téléphone.
+  t.after(desktop);
   await send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
   await send('Page.navigate', { url: `${server.links[0]}?seed=1` });
   await until('window.probe?.drawing?.tick > 200');
@@ -817,13 +827,11 @@ test('the versions play all at once with the same actions, or one alone, and eit
   await sleep(500);
   assert.equal(await paused(), true);
   await pressBox('Toutes');
-
-  // La souris mène dans la colonne qu'elle survole : le même point du jeu, quelle que soit la colonne.
-  const column = (index) => evaluate(`(() => {
-    const c = document.querySelector("canvas").getBoundingClientRect(), w = c.width / 2, s = Math.min(w / 360, c.height / 640);
-    return { x: ${index} * w + (w - 360 * s) / 2 + 100 * s, y: (c.height - 640 * s) / 2 + 500 * s };
-  })()`);
-  await mouse('mouseMoved', await column(1));
+  // La souris mène dans la colonne qu'elle survole : la dernière peinte, où `painted.view` la place, sans secousse.
+  t.after(() => send('Emulation.setEmulatedMedia', { features: [] }));
+  await send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] });
+  await sleep(100);
+  await mouse('mouseMoved', await seenAt(100, 500));
   await until(`[...probe.versions].some((h) => Math.abs(probe.drawings.get(h).player_x / 65536 - 100) < 2)`);
 
   // Garder depuis les deux à la fois : la partie continue du point où cette version a été jouée.
@@ -836,8 +844,7 @@ test('the versions play all at once with the same actions, or one alone, and eit
 
   // Sur téléphone, une seule d'abord.
   await answered([{ name: 'Un', settings: { 'leuko.vitesse': 4 } }, { name: 'Deux', settings: { 'leuko.vitesse': 6 } }], async () => {
-    await send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 3, mobile: true });
-    await send('Emulation.setTouchEmulationEnabled', { enabled: true });
+    await phone(t, 390, 844);
     // La version gardée est devenue la partie en cours.
     await evaluate('probe.versions.clear()');
   });
@@ -846,8 +853,152 @@ test('the versions play all at once with the same actions, or one alone, and eit
   await until('probe.versions.size === 2');
   await pressBox('Abandonner');
   await until(`!${box()}.offsetHeight && probe.versions.size === 0`);
-  await send('Emulation.setTouchEmulationEnabled', { enabled: false });
-  await send('Emulation.clearDeviceMetricsOverride');
+  await server.stop();
+  assert.deepEqual(errors, []);
+});
+
+const center = (element) => evaluate(`(() => { const r = ${element}.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`);
+async function tap(at) {
+  await touch('touchStart', { x: at.x, y: at.y });
+  await touch('touchEnd');
+}
+const boxButton = (label) => `[...document.querySelectorAll("form button")].find((b) => b.textContent === ${JSON.stringify(label)})`;
+const tapBox = async (label) => tap(await center(boxButton(label)));
+// Le point de l'écran d'un point du jeu, là où la page le peint maintenant : `painted.view` est sa dernière mise en place.
+const seenAt = (x, y) => evaluate(`({ x: painted.view.left + ${x} * painted.view.scale, y: painted.view.top + ${y} * painted.view.scale })`);
+// Ni la boîte ni le bouton « Pause » ne couvrent le jeu.
+const covering = () => evaluate(`(() => {
+  const { left, top, scale } = painted.view;
+  const drawn = { left, top, right: left + 360 * scale, bottom: top + 640 * scale };
+  return [...document.querySelectorAll('form, body > button')].filter((element) => element.offsetHeight).filter((element) => {
+    const r = element.getBoundingClientRect();
+    return r.left < drawn.right - 1 && r.right > drawn.left + 1 && r.top < drawn.bottom - 1 && r.bottom > drawn.top + 1;
+  }).map((element) => element.textContent);
+})()`);
+// Un clavier à l'écran qui couvre le bas de la page sans la redimensionner, comme sur iOS et Android : Chrome n'en simule pas.
+const keyboard = (height) => evaluate(`(() => {
+  const view = window.visualViewport;
+  if (${height}) Object.defineProperty(view, 'height', { configurable: true, get: () => document.documentElement.clientHeight - ${height} });
+  else delete view.height;
+  view.dispatchEvent(new Event('resize'));
+})()`);
+async function leaveAndReturn() {
+  const { targetId } = await send('Target.createTarget', { url: 'about:blank' });
+  await until('document.hidden');
+  await sleep(700);
+  await send('Target.closeTarget', { targetId });
+  await send('Page.bringToFront');
+  await until('!document.hidden');
+}
+
+test('the whole loop with a finger, on a phone held upright or sideways', async (t) => {
+  const original = immortal(await gameSettings());
+  const copy = await copyWith('finger', original);
+  const file = join(copy, GAME, 'reglages.toml');
+  await machineConfig('finger-config');
+  const server = await dev(copy, 'finger-config');
+  const versions = [{ name: 'Vif', settings: { 'leuko.vitesse': 9 } }, { name: 'Posé', settings: { 'leuko.vitesse': 2.5 } }];
+  const wait = async () => (await agent(copy, 'finger-config', 'wait').done).out;
+
+  // Un téléphone dont la barre du navigateur ne laisse pas de bande libre au-dessus du jeu, debout puis couché.
+  for (const [width, height] of [[390, 700], [844, 390]]) {
+    const where = `${width}×${height}`;
+    await writeFile(file, original);
+    await phone(t, width, height);
+    await send('Page.navigate', { url: `${server.links[0]}?seed=1&w=${width}` });
+    await until(`location.search === '?seed=1&w=${width}' && window.probe?.drawing?.tick > 200`);
+    assert.deepEqual(await covering(), [], `${where} : en jouant`);
+
+    // Glisser et pincer ne font ni défiler ni zoomer.
+    await touch('touchStart', { x: 100, y: 100, id: 1 }, { x: 200, y: 200, id: 2 });
+    for (let step = 1; step <= 5; step += 1) {
+      await touch('touchMove', { x: 100 - 15 * step, y: 100 - 15 * step, id: 1 }, { x: 200 + 15 * step, y: 200 + 15 * step, id: 2 });
+    }
+    await touch('touchEnd');
+    const moved = '({ scale: visualViewport.scale, x: scrollX, y: scrollY })';
+    await sleep(300);
+    assert.deepEqual(await evaluate(moved), { scale: 1, x: 0, y: 0 }, where);
+
+    const sayWithFinger = async (phrase) => {
+      // Leuko tout en bas, là où la boîte va paraître.
+      await touch('touchStart', { x: width / 2, y: 60 });
+      await touch('touchMove', { x: width / 2, y: height - 5 });
+      await until('probe.drawing.player_y / 65536 > 600');
+      await touch('touchEnd');
+      await tap(await center('document.querySelector("body > button")'));
+      assert.equal(await paused(), true);
+      const leuko = await player();
+      await tap(await seenAt(leuko.x, leuko.y));
+      assert.match(await panel(), /^Leuko\n/, where);
+      await sleep(200);
+      assert.notEqual(await evaluate('document.activeElement.tagName'), 'INPUT', `${where} : désigner n’ouvre pas le clavier`);
+      assert.deepEqual(await covering(), [], `${where} : à la désignation`);
+      await tap(await center(box(' input')));
+      await until('document.activeElement.tagName === "INPUT"');
+      // Ni le champ ni rien d'autre ne laisse la page défiler dans les deux sens ou zoomer.
+      assert.deepEqual(await evaluate('[...document.querySelectorAll("*")].map((e) => getComputedStyle(e).touchAction).filter((a) => a !== "none" && a !== "pan-x")'), [], where);
+      await keyboard(Math.round(height * 0.55));
+      await sleep(200);
+      const visible = height - Math.round(height * 0.55);
+      for (const element of [box(' input'), boxButton('Envoyer')]) {
+        const { top, bottom } = await evaluate(`(({ top, bottom }) => ({ top, bottom }))(${element}.getBoundingClientRect())`);
+        assert.ok(top >= 0 && bottom <= visible, `${where} : le clavier cache ${element} (${top} à ${bottom}, ${visible} visibles)`);
+      }
+      await send('Input.insertText', { text: phrase });
+      await tapBox('Envoyer');
+      await keyboard(0);
+    };
+
+    // Partir pendant que la demande attend un agent, puis revenir, la retrouve.
+    await sayWithFinger('trop lent');
+    await saysBox('Aucun agent n’est à l’écoute');
+    await leaveAndReturn();
+    await saysBox('Aucun agent n’est à l’écoute');
+    const request = await wait();
+    assert.equal(request.phrase, 'trop lent');
+    assert.equal((await agent(copy, 'finger-config', 'send', String(request.id), JSON.stringify(versions)).done).code, 0);
+    await until(`!!${boxButton('Posé')}`);
+    await sleep(300);
+    assert.equal((await versionsShown()).length, 1, `${where} : une seule d’abord`);
+    assert.deepEqual(await covering(), [], `${where} : les versions`);
+
+    // Une par une, puis toutes à la fois, menées au doigt.
+    await tap(await center('document.querySelector("body > button")'));
+    const start = (await versionsShown())[0];
+    await touch('touchStart', { x: width / 2, y: 100 });
+    await touch('touchMove', { x: width / 2 - 40, y: 100 });
+    await until(`probe.drawing.player_x / 65536 < ${start.x - 20}`);
+    await touch('touchEnd');
+    await tapBox('Posé');
+    await until('probe.versions.size === 1 && probe.drawing.tick > 0');
+    await tapBox('Toutes');
+    await until('probe.versions.size === 2');
+    assert.deepEqual(await covering(), [], `${where} : toutes à la fois`);
+    const together = await versionsShown();
+    await touch('touchStart', { x: width / 4, y: 100 });
+    await touch('touchMove', { x: width / 4 - 30, y: 100 });
+    await until(`[...probe.versions].every((h) => probe.drawings.get(h).player_x / 65536 < ${together[0].x - 10})`);
+    await touch('touchEnd');
+
+    // Partir pendant les versions les retrouve, en pause.
+    await leaveAndReturn();
+    assert.equal(await paused(), true);
+    assert.equal((await versionsShown()).length, 2);
+    await tapBox('Rejouer');
+    assert.equal(await paused(), false);
+    await tapBox('Garder Posé');
+    await until(`!${box()}.offsetHeight && probe.versions.size === 1`);
+    assert.match(await readFile(file, 'utf8'), /^vitesse = 2\.5 /m, where);
+
+    // Puis un abandon.
+    await sleep(300);
+    await evaluate('probe.versions.clear()');
+    await sayWithFinger('encore');
+    assert.equal((await wait()).phrase, 'encore');
+    const tick = await evaluate('probe.drawing.tick');
+    await tapBox('Abandonner');
+    await until(`!${box()}.offsetHeight && probe.drawing.tick > ${tick}`);
+  }
   await server.stop();
   assert.deepEqual(errors, []);
 });

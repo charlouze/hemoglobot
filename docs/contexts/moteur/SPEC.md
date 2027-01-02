@@ -46,6 +46,8 @@ Une partie a une seule demande à la fois et reste en pause jusqu'au choix. L'hu
 
 `hglob wait` attend une demande et la remet à l'agent. Une demande n'est remise qu'à un seul agent ; celle qui n'a pas trouvé d'agent à l'écoute est gardée pour le premier qui écoute, tant que `hglob dev` tourne.
 
+Toute la boucle « montrer, dire, choisir » se fait au doigt sur un téléphone, sans souris ni clavier physique.
+
 La page dit si aucun agent n'est à l'écoute, ou si un agent a reçu la demande.
 
 ## Choisir

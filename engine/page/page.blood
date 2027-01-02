@@ -30,6 +30,8 @@ const FAR = 1000 * ONE;
 // Au-delà, la partie ralentit au lieu de courir après l'horloge.
 const MAX_TICKS_PER_FRAME = 4;
 const OUT_SIZE = 1 << 20;
+// Le coin en haut à droite que prend le bouton « Pause », sous son plus long libellé, en points d'écran.
+const BUTTON_WIDTH = 120, BUTTON_HEIGHT = 52;
 // La durée des effets, en millisecondes, et la secousse la plus forte, en unités du jeu. Le flash reste plus
 // court que l'écart entre deux coups à la cadence livrée, pour clignoter au lieu de rester allumé.
 const FLASH = 80, EXPLOSION = 300, SHAKE = 250, SHAKE_SIZE = 8;
@@ -196,8 +198,10 @@ function draw(now) {
 
 function paint(playthrough, left, w, h, now) {
   const { width, height, color } = playthrough.drawing.screen;
-  const scale = Math.min(w / width, h / height);
-  const view = playthrough.view = { scale, left: left + (w - width * scale) / 2, top: (h - height * scale) / 2 };
+  // Quand le côté du jeu ne loge pas le bouton, le jeu se tient dessous.
+  const band = (w - width * Math.min(w / width, h / height)) / 2 < BUTTON_WIDTH ? BUTTON_HEIGHT : 0;
+  const scale = Math.min(w / width, (h - band) / height);
+  const view = playthrough.view = { scale, left: left + (w - width * scale) / 2, top: Math.max(band, (h - height * scale) / 2) };
   context.save();
   // La secousse ne déplace que le dessin : le pointeur garde les coordonnées du jeu.
   const shake = reducedMotion.matches ? 0 : Math.max(0, playthrough.shakeUntil - now) / SHAKE * SHAKE_SIZE * scale;
@@ -398,10 +402,10 @@ designation = {
       && shape.y + shape.radius > 0 && shape.y - shape.radius < height * ONE;
     const near = lead.drawing.shapes.filter((shape) => seen(shape) && gap(shape) <= slack).sort((a, b) => gap(a) - gap(b) || a.radius - b.radius);
     // Toucher encore au même endroit passe au suivant : un objet entièrement recouvert se désigne aussi.
-    const again = tapped && Math.hypot(at.x - tapped.x, at.y - tapped.y) <= SAME_SPOT / lead.view.scale * ONE;
+    const again = tapped && Math.hypot(event.clientX - tapped.clientX, event.clientY - tapped.clientY) <= SAME_SPOT;
     const next = again ? near.findIndex((shape) => shape.object_id === designated?.object_id) + 1 : 0;
     const shape = near[next % near.length];
-    tapped = at;
+    tapped = event;
     if (!shape) {
       designated = null;
       panel.hidden = true;
@@ -450,14 +454,18 @@ let request = null;
 const box = document.body.appendChild(document.createElement('form'));
 document.head.appendChild(document.createElement('style')).textContent = 'form { position: fixed; left: .5em; right: .5em;'
   + 'bottom: .5em; margin: auto; max-width: 30em; z-index: 2; display: flex; flex-wrap: wrap; gap: .5em; justify-content: center; align-items: center;'
-  + 'padding: .5em; border-radius: .5em; background: rgba(0, 0, 0, .85); color: white; font: 1rem system-ui, sans-serif; } form[hidden] { display: none; }';
+  + 'padding: .5em; border-radius: .5em; background: rgba(0, 0, 0, .85); color: white; font: 1rem system-ui, sans-serif; } form[hidden] { display: none; }'
+  // Couché, la hauteur manque : la boîte s’élargit pour tenir en moins de rangées.
+  + '@media (orientation: landscape) { form { max-width: none; } }';
 box.hidden = true;
 // Ses touchers ne mènent ni ne désignent rien.
 box.addEventListener('pointerdown', (event) => event.stopPropagation());
+// La boîte paraît sous un doigt encore posé : son lever ne doit pas y cliquer.
+canvas.addEventListener('touchend', (event) => event.preventDefault());
 const field = document.createElement('input');
 field.setAttribute('aria-label', 'Ce qui ne va pas');
 field.placeholder = 'Qu’est-ce qui ne va pas ?';
-field.style.cssText = 'flex: 1; min-width: 8em; min-height: 44px; font: inherit; user-select: text; -webkit-user-select: text; touch-action: auto;';
+field.style.cssText = 'flex: 1; min-width: 8em; min-height: 44px; font: inherit; user-select: text; -webkit-user-select: text; touch-action: pan-x;';
 const status = document.createElement('p');
 status.setAttribute('role', 'status');
 status.style.cssText = 'flex-basis: 100%; margin: 0; text-align: center; white-space: pre-wrap;';
@@ -474,10 +482,15 @@ function lay(...parts) {
   box.hidden = false;
 }
 
-// Pendant une demande, le jeu se tient au-dessus de la boîte : elle n'en cache rien.
-new ResizeObserver(() => {
-  canvas.style.height = request && box.offsetHeight ? 'calc(100% - ' + (box.offsetHeight + 16) + 'px)' : '';
-}).observe(box);
+// La boîte se tient au-dessus du clavier à l'écran, et le jeu au-dessus d'elle : elle n'en cache rien.
+function fitAboveKeyboard() {
+  const lift = Math.max(0, document.documentElement.clientHeight - visualViewport.offsetTop - visualViewport.height);
+  box.style.bottom = 'calc(.5em + ' + lift + 'px)';
+  canvas.style.height = box.offsetHeight ? 'calc(100% - ' + (box.offsetHeight + 16 + lift) + 'px)' : '';
+}
+new ResizeObserver(fitAboveKeyboard).observe(box);
+visualViewport.addEventListener('resize', fitAboveKeyboard);
+visualViewport.addEventListener('scroll', fitAboveKeyboard);
 
 // L'objet que la demande désigne.
 let object = null;
