@@ -1,0 +1,90 @@
+namespace sim
+
+priv fn probe_replayable(seed: u64) -> Replayable<ProbeState> {
+    match Replayable.start(Probe {}, seed, "sonde.pas = 1") {
+        .Ok(live) => live
+        .Err(failure) => {
+            assert false
+            probe_replayable(seed)
+        }
+    }
+}
+
+priv fn replayed_hashes(text: str, up_to: u64) -> Vec<u64> {
+    let hashes: Vec<u64> = []
+    match read_replay(Probe {}, text) {
+        .Ok(source) => {
+            let _ = replayed(Probe {}, source, up_to, |p: Playthrough<ProbeState>| {
+                if p.tick > 0 { hashes.push(hash(p)) }
+            })
+        }
+        .Err(failure) => { assert false }
+    }
+    hashes
+}
+
+test "a replay with settings changed on the way gives the same hash at every tick, through JSON" {
+    let live = probe_replayable(7)
+    let hashes: Vec<u64> = []
+    for i in 0..8 {
+        if i == 3 { assert live.change(Probe {}, "sonde.pas = 2") is .Ok(_) }
+        live.advance(Probe {}, Action { x: if i < 5 { ONE } else { 0 }, y: 0 })
+        hashes.push(hash(live.playthrough))
+    }
+    // Un changement après le dernier tick, pendant une pause, est gardé lui aussi.
+    assert live.change(Probe {}, "sonde.pas = 9") is .Ok(_)
+    let text = std.json.encode(live.replay)
+    assert replayed_hashes(text, std.u64.MAX) == hashes
+    assert replayed_hashes(text, 4) == hashes[0..4].to_vec()
+    // Rejouée jusqu'à un tick, la partie a le hash de ce tick, même quand les réglages y changent.
+    let .Ok(source) = read_replay(Probe {}, text) else { assert false; return }
+    let .Ok(cut) = replayed(Probe {}, source, 3, |_p: Playthrough<ProbeState>| {}) else { assert false; return }
+    assert hash(cut.playthrough) == hashes[2]
+    let .Ok(source) = read_replay(Probe {}, text) else { assert false; return }
+    let .Ok(again) = replayed(Probe {}, source, std.u64.MAX, |_p: Playthrough<ProbeState>| {}) else { assert false; return }
+    assert hash(again.playthrough) == hash(live.playthrough)
+    assert std.json.encode(again.replay) == text
+}
+
+test "a replay keeps held actions together, and neither unchanged nor refused settings" {
+    let live = probe_replayable(7)
+    for _ in 0..3 { live.advance(Probe {}, Action { x: ONE, y: 0 }) }
+    assert live.change(Probe {}, "# un commentaire\nsonde.pas = 1") is .Ok(_)
+    assert live.change(Probe {}, "sonde.pas = 99") is .Err(_)
+    assert live.replay.actions.len() == 1
+    assert live.replay.actions[0].ticks == 3
+    assert live.replay.changes.is_empty()
+    assert live.replay.ticks_per_second == 60
+}
+
+test "a finished playthrough adds nothing to its replay" {
+    let live = probe_replayable(7)
+    for _ in 0..30 { live.advance(Probe {}, Action { x: ONE, y: 0 }) }
+    assert live.replay.actions[0].ticks == 20
+    assert live.change(Probe {}, "sonde.pas = 2") is .Ok(_)
+    assert live.replay.changes.is_empty()
+}
+
+priv fn replay_refusal(text: str) -> str {
+    match read_replay(Probe {}, text) {
+        .Ok(_) => "accepté"
+        .Err(failure) => {
+            assert failure.code == "invalid_replay"
+            failure.message.clone()
+        }
+    }
+}
+
+test "an unreadable or incomplete replay is refused, and says why" {
+    let good = std.json.encode(probe_replayable(7).replay)
+    assert replay_refusal(good) == "accepté"
+    assert replay_refusal("").contains("replay illisible ou incomplet")
+    assert replay_refusal("{").contains("replay illisible ou incomplet")
+    assert replay_refusal(good.replace("\"actions\":[]", "\"other\":[]")).contains("actions")
+    assert replay_refusal(good.replace("\"ticks_per_second\":60", "\"ticks_per_second\":30")).contains("30 ticks par seconde")
+    assert replay_refusal(good.replace("sonde.pas = 1", "sonde.pas = 99")).contains("sonde.pas")
+    let late = good.replace("\"changes\":[]", "\"changes\":[{\"tick\":5,\"settings\":\"sonde.pas = 2\"}]")
+    assert replay_refusal(late).contains("après la fin")
+    let bad = good.replace("\"changes\":[]", "\"changes\":[{\"tick\":0,\"settings\":\"nope = 2\"}]")
+    assert replay_refusal(bad).contains("nope")
+}

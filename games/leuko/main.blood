@@ -2,7 +2,15 @@ namespace leuko
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
-        let reply = sim.headless(LeukoGame {}, std.os.args())
+        let args = std.os.args()
+        // Un replay illisible arrête le programme.
+        let input = if sim.wants_replay(args) {
+            try { std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()? } catch {
+                std.sys.IoError { .. } => return 1,
+                std.Malformed { .. } => return 1,
+            }
+        } else { "" }
+        let reply = sim.headless(LeukoGame {}, args, input)
         std.sys.Stdio.write_out(std.bytes.of_str(reply.out)) catch { std.sys.IoError { .. } => return 1 }
         reply.code
     }

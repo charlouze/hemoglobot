@@ -39,7 +39,17 @@ Un fait survenu à un tick, avec sa cause.
 _Avoid_: message, signal
 _Code_: `Event`
 
+**Histoire** :
+Les événements qui concernent un objet, depuis celui qui l'a créé.
+_Avoid_: historique, journal
+_Code_: `History`
+
 **Réglage** :
 Une valeur nommée qu'un jeu laisse changer sans toucher à son code.
 _Avoid_: paramètre, donnée, configuration
 _Code_: `Setting`
+
+**Replay** :
+Ce qui suffit à rejouer une partie à l'identique avec le même code : la graine, la fréquence des ticks, les réglages, leurs changements et les actions.
+_Avoid_: enregistrement, sauvegarde
+_Code_: `Replay`

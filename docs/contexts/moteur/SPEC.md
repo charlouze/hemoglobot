@@ -26,6 +26,8 @@ Seul l'affichage s'adapte à la machine. Une machine trop lente ralentit la part
 
 Une partie se met en pause quand sa page quitte l'écran, et attend que le joueur la reprenne.
 
+Un même replay donne à chaque tick le même état et le même hash, en natif et en WebAssembly.
+
 Chaque objet donne son nom, les réglages qui le gouvernent et l'événement qui l'a créé. Chaque événement donne sa cause : un autre événement, une action ou le début de la partie.
 
 ## Réglages

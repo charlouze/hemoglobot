@@ -1,4 +1,4 @@
-// La page de Leuko dans un vrai Chrome, publiée puis sous `hglob dev` : `node --test engine/page/chrome_test.mjs`.
+// La page de Leuko dans un vrai Chrome, publiée puis sous `hglob dev`, et son module WebAssembly sans page : `node --test engine/page/chrome_test.mjs`.
 // Il faut node 22 au moins, blood et Chrome (`CHROME` donne son chemin s'il n'est pas `google-chrome`).
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
@@ -22,12 +22,21 @@ WebAssembly.instantiate = async (...args) => {
   const probe = window.probe = { starts: 0, frames: 0 };
   const hg = (op, h, a, b, data, length, out, size) => {
     const result = game.hg(op, h, a, b, data, length, out, size);
-    if (op === 0) Object.assign(probe, { starts: probe.starts + 1, seed: a, handle: result, actions: [] });
+    if (op === 0) Object.assign(probe, { starts: probe.starts + 1, seed: a, handle: result, actions: [], hashes: [] });
     if (op === 1) probe.actions.push([a, b]);
+    if (op === 1 && location.search.includes('hashes')) probe.hashes.push(probe.hash());
     if (op === 2) probe.drawing = JSON.parse(new TextDecoder().decode(new Uint8Array(game.memory.buffer, out, Number(result))));
     return result;
   };
   probe.hash = () => BigInt.asUintN(64, game.hg(3, probe.handle, 0, 0, 0, 0, 0, 0)).toString(16).padStart(16, '0');
+  // L'opération WEB_REPLAY.
+  probe.replay = () => {
+    const size = 1 << 22, at = game.blood_alloc(size, 16) >>> 0;
+    const length = Number(game.hg(6, probe.handle, 0, 0, 0, 0, at, size));
+    const text = new TextDecoder().decode(new Uint8Array(game.memory.buffer, at, length));
+    game.blood_free(at, size);
+    return text;
+  };
   const exports = { ...game, hg };
   return { instance: { exports } };
 };
@@ -80,6 +89,17 @@ async function assertSameHash(cwd = ROOT, game = GAME) {
   const run = JSON.parse(execFileSync(hglob, ['run', game, '--seed', String(page.seed), '--ticks', String(page.tick),
     '--actions', JSON.stringify(holds), '--json'], { cwd, encoding: 'utf8' }));
   assert.equal(run.hash, page.hash);
+}
+
+// Rejoue le replay de la page avec `hglob run` et compare le hash de chaque tick.
+async function assertSameReplay(cwd) {
+  const page = await evaluate('({ replay: probe.replay(), hashes: probe.hashes, hash: probe.hash() })');
+  const run = JSON.parse(execFileSync(hglob, ['run', GAME, '--replay', '--hashes', '--json'],
+    { cwd, encoding: 'utf8', input: page.replay }));
+  assert.ok(page.hashes.length > 0);
+  assert.deepEqual(run.hashes, page.hashes);
+  assert.equal(run.hash, page.hash);
+  return JSON.parse(page.replay);
 }
 
 before(async () => {
@@ -300,6 +320,56 @@ test('a page that cannot load its game says so', async () => {
   errors.length = 0;
 });
 
+// `sim.web` sans page : le module WebAssembly du jeu publié, appelé d'ici.
+async function loadWasm() {
+  const game = (await WebAssembly.instantiate(await readFile(join(ROOT, site, 'jeu.wasm')), {})).instance.exports;
+  game.__wasm_call_ctors?.();
+  const size = 1 << 22, data = game.blood_alloc(size, 16) >>> 0, out = game.blood_alloc(size, 16) >>> 0;
+  // Les opérations de `sim.web`, rendues en fonctions.
+  const call = (op, h, a = 0, b = 0, text = '') => {
+    const bytes = new TextEncoder().encode(text);
+    new Uint8Array(game.memory.buffer, data, bytes.length).set(bytes);
+    return game.hg(op, h, a, b, data, bytes.length, out, size);
+  };
+  return {
+    start: (seed, settings) => call(0, 0n, seed, 0, settings),
+    step: (h, x, y) => call(1, h, x, y),
+    hash: (h) => BigInt.asUintN(64, call(3, h)).toString(16).padStart(16, '0'),
+    settings: (h, settings) => call(4, h, 0, 0, settings),
+    replay: (h) => { const length = Number(call(6, h)); return new TextDecoder().decode(new Uint8Array(game.memory.buffer, out, length)); },
+    load: (h, replay) => call(7, h, -1, 0, replay),
+  };
+}
+
+test('replays of many seeds give the same hash at every tick, natively and in WebAssembly', async () => {
+  const wasm = await loadWasm();
+  const settings = await readFile(join(ROOT, GAME, 'reglages.toml'), 'utf8');
+  const changed = settings.replace(/^vitesse = 1\.5 /m, 'vitesse = 2.25 ');
+  assert.notEqual(changed, settings);
+  const native = join(ROOT, GAME, '.blood/hglob/jeu');
+  let handle = 0n, loaded = 0n, changes = 0;
+  for (let seed = 0; seed < 40; seed += 1) {
+    handle = wasm.start(seed, settings);
+    const hashes = [];
+    // Un déplacement tiré de la graine et du tick, tenu dix ticks.
+    for (let tick = 0; tick < 600; tick += 1) {
+      if (tick === 200) wasm.settings(handle, changed);
+      const turn = Math.imul(seed * 61 + Math.floor(tick / 10) + 1, 0x9e3779b1) >>> 0;
+      wasm.step(handle, (turn % 11 - 5) * ONE, ((turn >>> 8) % 11 - 5) * ONE);
+      // Une partie finie n’avance plus : son hash ne se répète pas dans le replay.
+      const hash = wasm.hash(handle);
+      if (hash !== hashes.at(-1)) hashes.push(hash);
+    }
+    const replay = wasm.replay(handle);
+    changes += JSON.parse(replay).changes.length;
+    const run = JSON.parse(execFileSync(native, ['--replay', '--hashes', '--json'], { input: replay, encoding: 'utf8', maxBuffer: 1 << 24 }));
+    assert.deepEqual(run.hashes, hashes, `graine ${seed}`);
+    loaded = wasm.load(loaded, replay);
+    assert.equal(wasm.hash(loaded), run.hash, `graine ${seed}, rejouée dans la page`);
+  }
+  assert.ok(changes > 20, `des réglages changés en cours de partie : ${changes}`);
+});
+
 // Une copie du dépôt, pour que `hglob` y lise d'autres réglages.
 async function copyWith(name, text) {
   const copy = join(dir, name);
@@ -469,7 +539,7 @@ test('under hglob dev, the running playthrough follows the settings, and the pag
   await writeFile(join(dir, 'live-config', 'hglob', 'config.toml'), `port = ${await freePort()}\n`);
   let server = await dev(copy, 'live-config');
   const [link] = server.links;
-  await send('Page.navigate', { url: `${link}?seed=1` });
+  await send('Page.navigate', { url: `${link}?seed=1&hashes` });
   await until('window.probe?.drawing?.shapes.some((shape) => shape.color === "#7bc043")');
   assert.equal(await microbeSpeed(), 1.5);
 
@@ -488,6 +558,8 @@ test('under hglob dev, the running playthrough follows the settings, and the pag
   await sleep(100);
   assert.equal(await microbeSpeed(), 2);
   assert.equal(await evaluate('probe.starts'), 1, 'sans relancer la partie');
+  const replay = await assertSameReplay(copy);
+  assert.equal(replay.changes.length, 2, 'le réglage refusé n’y est pas');
 
   // Le panneau d'un objet désigné suit aussi, la partie restant en pause.
   await press('KeyP', 80);

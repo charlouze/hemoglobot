@@ -3,7 +3,7 @@ namespace sim
 fn run_probe_with(text: str, line: str) -> Reply {
     let args: Vec<str> = ["--settings", text.clone()]
     for word in line.split(" ") { args.push(word.clone()) }
-    headless(Probe {}, args)
+    headless(Probe {}, args, "")
 }
 
 fn run_probe(line: str) -> Reply { run_probe_with("sonde.pas = 3", line) }
@@ -57,5 +57,52 @@ test "a changed setting changes the run, and a refused one is an error a program
         "{\"error\":{\"code\":\"invalid_setting\",\"message\":\"sonde.pas : valeur refusée, attendu un entier de 1 à 9\"}}\n"
     assert run_probe_with("[", line).out.contains("\"code\":\"invalid_toml\"")
     assert run_probe_with("-- = 1", line).out.contains("\"code\":\"invalid_setting\"")
-    assert headless(Probe {}, ["--seed", "1", "--ticks", "1"]).out == "erreur : argument manquant : --settings\n"
+    assert headless(Probe {}, ["--seed", "1", "--ticks", "1"], "").out == "erreur : argument manquant : --settings\n"
+}
+
+fn run_replay(replay: str, line: str) -> Reply {
+    let args: Vec<str> = ["--replay"]
+    for word in line.split(" ") { args.push(word.clone()) }
+    headless(Probe {}, args, replay)
+}
+
+fn changed_replay() -> Replayable<ProbeState> {
+    let live = probe_replayable(7)
+    live.advance(Probe {}, Action { x: ONE, y: 0 })
+    assert live.change(Probe {}, "sonde.pas = 2") is .Ok(_)
+    live.advance(Probe {}, Action { x: ONE, y: 0 })
+    live.advance(Probe {}, Action { x: ONE, y: 0 })
+    live
+}
+
+test "a run of a replay gives the state and hash the playthrough had, at any tick" {
+    let live = changed_replay()
+    let replay = std.json.encode(live.replay)
+    let all = run_replay(replay, "--json")
+    assert all.code == 0
+    let last = hex(hash(live.playthrough))
+    assert all.out.contains("\"hash\":\"$last\"")
+    assert all.out.contains("\"ticks\":3,\"ticks_per_second\":60,\"seed\":7")
+    assert !all.out.contains("hashes") && !all.out.contains("history")
+    assert run_replay(replay, "--ticks 2 --json").out.contains("\"ticks\":2,")
+    let each = run_replay(replay, "--hashes --json").out
+    assert each.contains("\"$last\"]")
+    assert run_replay(replay, "--hashes").out.split("\n").len() > 5
+}
+
+test "a run of a replay gives the history of an object, each event with its cause" {
+    let replay = std.json.encode(changed_replay().replay)
+    // L'objet 1 est né au premier tick ; le tableau plein n'en crée que deux.
+    let born = run_replay(replay, "--history 1 --json").out
+    assert born.contains("\"history\":[{\"id\":1,\"tick\":1,\"kind\":\"naissance\",\"cause\":{\"Action\":{\"tick\":1}},\"object_id\":1}]")
+    assert run_replay(replay, "--history 0 --json").out.contains("\"kind\":\"debut\",\"cause\":\"Start\"")
+    assert run_replay(replay, "--history 99 --json").out.contains("\"history\":[]")
+    assert run_replay(replay, "--history 1").out.contains("tick 1 : naissance")
+}
+
+test "a run refuses a replay it cannot read, and arguments a replay already fixes" {
+    assert run_replay("{", "--json").out.contains("\"code\":\"invalid_replay\"")
+    let replay = std.json.encode(changed_replay().replay)
+    assert run_replay(replay, "--seed 1 --json").out.contains("\"code\":\"unknown_argument\"")
+    assert run_replay(replay, "--actions [] --json").out.contains("\"code\":\"unknown_argument\"")
 }

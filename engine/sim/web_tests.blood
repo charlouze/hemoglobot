@@ -32,7 +32,7 @@ priv fn ask(op: u32, h: u64, a: i32, b: i32, text: str) -> (u64, str) {
     let out: Vec<u8> = Vec.filled(4096, 0u8)
     let settings_text = std.bytes.of_str(text)
     let n = web<DotState, Dot>(Dot {}, op, h, a, b, settings_text.view_of(), mut out.items.slice_mut(0, 4096))
-    if op != WEB_DRAW && op != WEB_OBJECTS { return (n, "") }
+    if op != WEB_DRAW && op != WEB_OBJECTS && op != WEB_REPLAY { return (n, "") }
     (n, std.text.from_utf8(out.slice(0, n)) catch { std.Malformed { .. } => "illisible" })
 }
 
@@ -77,4 +77,34 @@ test "new settings apply from the next tick, and refused or late ones change not
     let finished = ask(WEB_HASH, h, 0, 0, "").0
     assert ask(WEB_SETTINGS, h, 0, 0, "dot.step = 1").0 == 0
     assert ask(WEB_HASH, h, 0, 0, "").0 == finished
+}
+
+test "the page keeps the replay of its playthrough, and plays it again up to any tick" {
+    let (h, _) = ask(WEB_START, 0, 5, 0, "dot.step = 2")
+    let _ = ask(WEB_STEP, h, 1, 0, "")
+    let after_one = ask(WEB_HASH, h, 0, 0, "").0
+    let _ = ask(WEB_SETTINGS, h, 0, 0, "dot.step = 5")
+    let _ = ask(WEB_STEP, h, 1, 0, "")
+    let (length, replay) = ask(WEB_REPLAY, h, 0, 0, "")
+    assert length == replay.len()
+    assert replay == "{\"seed\":5,\"ticks_per_second\":60,\"settings\":\"dot.step = 2\",\"changes\":[{\"tick\":1,\"settings\":\"dot.step = 5\"}],\"actions\":[{\"ticks\":2,\"action\":{\"x\":1,\"y\":0}}]}"
+    let (again, _) = ask(WEB_LOAD, 0, -1, 0, replay)
+    assert ask(WEB_HASH, again, 0, 0, "").0 == ask(WEB_HASH, h, 0, 0, "").0
+    assert ask(WEB_REPLAY, again, 0, 0, "").1 == replay
+    let (cut, _) = ask(WEB_LOAD, again, 1, 0, replay)
+    assert ask(WEB_REPLAY, cut, 0, 0, "").1.contains("\"actions\":[{\"ticks\":1,")
+    assert ask(WEB_HASH, again, 0, 0, "").0 == 0
+    // Coupée au tick 1, la partie a le hash de ce tick, avant le changement de réglages qui l'a suivi.
+    assert ask(WEB_HASH, cut, 0, 0, "").0 == after_one
+    // Un replay refusé ne libère pas la partie en cours.
+    assert ask(WEB_LOAD, cut, -1, 0, "{}").0 == 0
+    assert ask(WEB_HASH, cut, 0, 0, "").0 != 0
+}
+
+test "a replay too long for the buffer gives its length without being cut" {
+    let (h, _) = ask(WEB_START, 0, 5, 0, "dot.step = 2")
+    let out: Vec<u8> = Vec.filled(4, 0u8)
+    let n = web<DotState, Dot>(Dot {}, WEB_REPLAY, h, 0, 0, std.bytes.of_str("").view_of(), mut out.items.slice_mut(0, 4))
+    assert n == ask(WEB_REPLAY, h, 0, 0, "").0 && n > 4
+    assert out[0] == 0u8
 }

@@ -190,7 +190,7 @@ priv layer SettingsWatch(dir: str, binary: str, watched: view std.sync.Mutex<Set
         // shortcut: la validation bloque le serveur le temps d'un lancement du jeu, à chaque changement du fichier.
         let changed = watched.with(|mut w: SettingsState| {
             let updated = refresh(mut w, read, |text: str| -> Result<(), str> {
-                let reply = launch_game(binary, check_args(text, true), true)
+                let reply = launch_game(binary, check_args(text, true), .None, true)
                 if reply.code == 0 { .Ok(()) } else { .Err(message_of(reply)) }
             })
             if updated { Option.Some(std.json.encode(w.news)) } else { Option.None }

@@ -1,7 +1,7 @@
 /// La commande `hglob`. Elle ne connaît aucun jeu : elle compile celui qu'on lui désigne et le lance.
 namespace hglob
 
-priv const USAGE: str = "usage : hglob new <nom> [--json], hglob run <dossier du jeu> --seed N --ticks N [--actions JSON] [--json], hglob build <dossier du jeu> [--json], ou hglob dev <dossier du jeu> [--json]"
+priv const USAGE: str = "usage : hglob new <nom> [--json], hglob run <dossier du jeu> (--seed N --ticks N [--actions JSON] | --replay [--ticks N] < replay.json) [--history ID] [--hashes] [--json], hglob build <dossier du jeu> [--json], ou hglob dev <dossier du jeu> [--json]"
 /// Le site publié d'un jeu, dans son dossier.
 priv const SITE: str = ".blood/hglob/site"
 
@@ -41,18 +41,32 @@ priv fn compile(dir: str, args: Vec<str>, json: bool) -> Result<(), sim.Reply> n
     .Ok(())
 }
 
-/// Compile le programme natif du jeu et lui passe les arguments de `run`.
-priv fn run_game(dir: str, args: Vec<str>, json: bool) -> sim.Reply needs { std.sys.Process } {
+/// Compile le programme natif du jeu et lui passe les arguments de `run`, et `input` sur son entrée standard.
+priv fn run_game(dir: str, args: Vec<str>, input: Option<str>, json: bool) -> sim.Reply needs { std.sys.Process } {
     if compile(dir, ["-o", ".blood/hglob/jeu"], json) is .Err(reply) { return reply.clone() }
-    launch_game(std.path.join(dir, ".blood/hglob/jeu"), args, json)
+    launch_game(std.path.join(dir, ".blood/hglob/jeu"), args, input, json)
+}
+
+priv fn feed(run: std.sys.Command, input: str) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let child = std.sys.spawn_io(run, std.sys.SpawnOptions.piped())?
+    // Un jeu qui refuse ses arguments finit sans tout lire : sa réponse dit pourquoi.
+    let sent = try child.write_all(std.bytes.of_str(input).view_of())
+    let output = child.close()?
+    if output.status == (.Code { code: 0 }) { sent? }
+    output
 }
 
 /// Lance le programme natif d'un jeu.
-priv fn launch_game(binary: str, args: Vec<str>, json: bool) -> sim.Reply needs { std.sys.Process } {
+priv fn launch_game(binary: str, args: Vec<str>, input: Option<str>, json: bool) -> sim.Reply needs { std.sys.Process } {
     // `/` en tête de chemin relatif : le programme se cherche depuis ici, pas dans le PATH.
     let run = std.sys.command(if binary.starts_with("/") { binary.clone() } else { "./$binary" })
     run.args = args.clone()
-    let ran = std.sys.Process.run_status(run) catch {
+    let ran = try {
+        match input {
+            .Some(text) => feed(run, text)?
+            .None => std.sys.Process.run_status(run)?
+        }
+    } catch {
         std.sys.IoError { .. } => return sim.error_reply("game_crashed", "le programme du jeu ne se lance pas", json)
     }
     relay(ran.status, ran.stdout, ran.stderr, json)
@@ -68,7 +82,7 @@ priv fn check_args(settings_text: str, json: bool) -> Vec<str> {
 /// Valide les réglages par le programme natif, compilé dans `native`, puis compile le jeu en WebAssembly dans `out`.
 priv fn compile_wasm(dir: str, settings_text: str, json: bool, native: str, out: str) -> Result<(), sim.Reply> needs { std.sys.Process } {
     if compile(dir, ["-o", native.clone()], json) is .Err(reply) { return .Err(reply.clone()) }
-    let checked = launch_game(std.path.join(dir, native), check_args(settings_text, json), json)
+    let checked = launch_game(std.path.join(dir, native), check_args(settings_text, json), .None, json)
     if checked.code != 0 { return .Err(checked) }
     let target = ["--target", "wasm32-unknown-unknown", "--emit", "cdylib", "-o"].to_vec()
     target.push(out.clone())
@@ -150,16 +164,32 @@ pub fn cli(args: Vec<str>) -> sim.Reply needs { std.sys.Clock, std.sys.Env, std.
     let dir = words[1].clone()
     let exists = std.sys.Fs.exists(std.path.join(dir, "package.blood")) catch { std.sys.IoError { .. } => false }
     if !exists { return sim.error_reply("unknown_game", "jeu inconnu : $dir", json) }
+    // Un replay porte ses réglages : le fichier du jeu n'est pas lu.
+    if command == "run" && sim.wants_replay(words) {
+        let input = try { std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()? } catch {
+            std.sys.IoError { .. } => return sim.error_reply("invalid_replay", "impossible de lire l'entrée standard", json),
+            std.Malformed { .. } => return sim.error_reply("invalid_replay", "replay illisible sur l'entrée standard (JSON en UTF-8 attendu)", json)
+        }
+        return run_game(dir, run_args(words, json), .Some(input), json)
+    }
     let settings_text = match read_settings_file(dir, json) {
         .Ok(text) => text
         .Err(reply) => return reply
     }
     if command == "build" { return build_site(dir, settings_text, json) }
     if command == "dev" { return dev(dir, settings_text, json) }
-    let rest: Vec<str> = ["--settings", settings_text.clone()]
+    let rest = run_args(words, json)
+    rest.push("--settings")
+    rest.push(settings_text.clone())
+    run_game(dir, rest, .None, json)
+}
+
+/// Les arguments de `run` que le programme du jeu reçoit.
+priv fn run_args(words: Vec<str>, json: bool) -> Vec<str> {
+    let rest: Vec<str> = []
     if json { rest.push("--json") }
     for i in 2..words.len() { rest.push(words[i].clone()) }
-    run_game(dir, rest, json)
+    rest
 }
 
 pub fn main() -> u8 {
