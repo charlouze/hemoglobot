@@ -1,0 +1,7 @@
+Package {
+    name: "starter"
+    entry: "starter.main"
+    caps: [.Env, .Stdio]
+    ffi: Ffi { symbols: ["hg"] }
+    deps: [Dep { name: "sim", caps: [] }]
+}

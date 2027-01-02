@@ -1,0 +1,22 @@
+namespace starter
+
+test "the pawn takes the target it reaches, and the last one ends the playthrough" {
+    let game = NewGame {}
+    let settings = sim.Settings { values: Map.new() }
+    settings.values.insert("pion.vitesse", 5 * sim.ONE)
+    settings.values.insert("cible.nombre", 1)
+    let random = sim.Random { seed: 1, drawn: 0 }
+    let events = sim.Events { tick: 0, next_id: 0, list: [] }
+    let state = game.start(settings, mut random, mut events)
+    assert !game.is_over(state, settings)
+    let taken = state.target.created_by.id
+    state.target.x = state.pawn.x
+    state.target.y = state.pawn.y
+    game.step(mut state, sim.Action { x: 0, y: 0 }, settings, mut random, mut events)
+    assert game.is_over(state, settings)
+    // La cible ramassée est celle qui explose.
+    for event in events.list {
+        if event.kind != "prise" { continue }
+        assert event.object_id == taken && game.effects(state, event) == [.Explosion]
+    }
+}

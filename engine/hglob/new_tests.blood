@@ -1,0 +1,77 @@
+namespace hglob
+
+/// Le squelette, réduit à ce qui porte son nom.
+priv fn fake_template() needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all("template") catch { std.sys.IoError { .. } => assert false }
+    for file in TEMPLATE_FILES {
+        let text = "namespace starter // $file"
+        std.sys.Fs.write("template/$file", std.bytes.of_str(text)) catch { _ => assert false }
+    }
+}
+
+priv fn text_of(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => "illisible"
+        std.Malformed { .. } => "illisible"
+    }
+}
+
+priv fn there(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => true }
+}
+
+test "new writes the skeleton under the game's name, and nothing else" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            fake_template()
+            let reply = call("new mon_jeu --json")
+            assert reply.code == 0 && reply.out == "{\"game\":\"games/mon_jeu\"}\n"
+            for file in TEMPLATE_FILES {
+                assert text_of("games/mon_jeu/$file") == "namespace mon_jeu // $file"
+            }
+            assert text_of("template/package.blood") == "namespace starter // package.blood"
+            assert call("new autre").out.contains("hglob dev games/autre")
+        }
+    }
+}
+
+test "new refuses a name already taken and changes nothing" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            fake_template()
+            assert call("new mon_jeu").code == 0
+            std.sys.Fs.write("games/mon_jeu/game.blood", std.bytes.of_str("mes règles")) catch { _ => assert false }
+            std.sys.Fs.make_dir_all("games/vide") catch { std.sys.IoError { .. } => assert false }
+            for name in ["mon_jeu", "vide", "sim", "page", "hglob", "starter", "toml", "http"] {
+                let reply = call("new $name --json")
+                assert reply.code == 1 && reply.out.contains("\"code\":\"name_taken\"")
+            }
+            assert text_of("games/mon_jeu/game.blood") == "mes règles"
+            assert !there("games/vide/game.blood") && !there("games/sim")
+        }
+    }
+}
+
+test "new refuses a name Blood cannot compile" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            fake_template()
+            for name in ["Jeu", "1jeu", "_jeu", "mon-jeu", "a.b", "../x", "a/b", "é", "match", "std", "con", "com1", "lpt0", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"] {
+                let reply = call("new $name --json")
+                assert reply.code == 1 && reply.out.contains("\"code\":\"invalid_name\"")
+            }
+            assert !there("games")
+        }
+    }
+}
+
+test "new says what it misses: a name, no more, and the template to copy" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            assert call("new --json").out.contains("\"code\":\"missing_argument\"")
+            assert call("new a b --json").out.contains("\"code\":\"unknown_argument\"")
+            assert call("new mon_jeu --json").out.contains("\"code\":\"unreadable_template\"")
+            assert !there("games")
+        }
+    }
+}

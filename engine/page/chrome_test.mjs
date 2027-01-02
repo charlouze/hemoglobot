@@ -68,7 +68,7 @@ const mouse = (type, { x, y }) => send('Input.dispatchMouseEvent', { type, x, y,
 const touch = (type, ...points) => send('Input.dispatchTouchEvent', { type, touchPoints: points });
 
 // Rejoue avec `hglob run` ce que la page a joué, et compare les hash.
-async function assertSameHash(cwd = ROOT) {
+async function assertSameHash(cwd = ROOT, game = GAME) {
   const page = await evaluate('({ seed: probe.seed, actions: probe.actions, hash: probe.hash(), tick: probe.drawing.tick })');
   assert.equal(page.actions.length, page.tick, 'un tick par action, aucun sauté');
   const holds = [];
@@ -77,7 +77,7 @@ async function assertSameHash(cwd = ROOT) {
     if (last && last.x === x / ONE && last.y === y / ONE) last.ticks += 1;
     else holds.push({ ticks: 1, x: x / ONE, y: y / ONE });
   }
-  const run = JSON.parse(execFileSync(hglob, ['run', GAME, '--seed', String(page.seed), '--ticks', String(page.tick),
+  const run = JSON.parse(execFileSync(hglob, ['run', game, '--seed', String(page.seed), '--ticks', String(page.tick),
     '--actions', JSON.stringify(holds), '--json'], { cwd, encoding: 'utf8' }));
   assert.equal(run.hash, page.hash);
 }
@@ -252,7 +252,7 @@ test('a page that cannot load its game says so', async () => {
 // Une copie du dépôt, pour que `hglob` y lise d'autres réglages.
 async function copyWith(name, text) {
   const copy = join(dir, name);
-  for (const part of ['workspace.blood', 'package.lock', 'engine', GAME]) await cp(join(ROOT, part), join(copy, part), { recursive: true });
+  for (const part of ['workspace.blood', 'package.lock', 'engine', 'template', GAME]) await cp(join(ROOT, part), join(copy, part), { recursive: true });
   await writeFile(join(copy, GAME, 'reglages.toml'), text);
   return copy;
 }
@@ -278,8 +278,8 @@ test('a slow machine slows the playthrough down and skips no tick', async () => 
 
 // `hglob dev` avec la configuration de machine de `dir`, jamais celle de l'humain.
 const devs = new Set();
-async function dev(cwd = ROOT, config = 'config') {
-  const child = spawn(hglob, ['dev', GAME, '--json'], { cwd, env: { ...process.env, XDG_CONFIG_HOME: join(dir, config) } });
+async function dev(cwd = ROOT, config = 'config', game = GAME) {
+  const child = spawn(hglob, ['dev', game, '--json'], { cwd, env: { ...process.env, XDG_CONFIG_HOME: join(dir, config) } });
   devs.add(child);
   const exited = new Promise((done) => child.on('exit', done));
   let out = '';
@@ -399,6 +399,27 @@ test('under hglob dev, the running playthrough follows the settings, and the pag
   server = await dev(copy, 'live-config');
   await until('!window.before && window.probe?.drawing?.tick > 0', 30000);
   assert.equal(await evaluate('probe.starts'), 1);
+  await server.stop();
+  assert.deepEqual(errors, []);
+});
+
+test('a game hglob new creates runs, builds and plays as it is', async () => {
+  const copy = await copyWith('new', await readFile(join(ROOT, GAME, 'reglages.toml'), 'utf8'));
+  const json = (...args) => JSON.parse(execFileSync(hglob, [...args, '--json'], { cwd: copy, encoding: 'utf8' }));
+  assert.deepEqual(json('new', 'essai'), { game: 'games/essai' });
+  assert.equal(json('run', 'games/essai', '--seed', '1', '--ticks', '60').ticks, 60);
+  assert.ok((await stat(join(copy, json('build', 'games/essai').site, 'jeu.wasm'))).size > 0);
+
+  await mkdir(join(dir, 'new-config', 'hglob'), { recursive: true });
+  await writeFile(join(dir, 'new-config', 'hglob', 'config.toml'), `port = ${await freePort()}\n`);
+  const server = await dev(copy, 'new-config', 'games/essai');
+  await send('Page.navigate', { url: `${server.links[0]}?seed=5` });
+  await until('location.search === "?seed=5" && window.probe?.drawing?.tick > 0');
+  // Mener le pion sur la cible la ramasse : une autre arrive.
+  const target = await evaluate('probe.drawing.shapes[0]');
+  await mouse('mouseMoved', await onScreen(target.x / ONE, target.y / ONE));
+  await until(`probe.drawing.shapes[0].object_id !== ${target.object_id}`);
+  await assertSameHash(copy, 'games/essai');
   await server.stop();
   assert.deepEqual(errors, []);
 });

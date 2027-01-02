@@ -8,6 +8,8 @@ Le Moteur couvre ce que tous les jeux partagent : la création d'un jeu, la part
 
 Toute commande `hglob` donne avec `--json` une sortie qu'un programme peut lire, erreurs comprises.
 
+`hglob new` crée un jeu jouable dans un paquet séparé du Moteur. Il refuse un nom déjà pris, sans rien modifier.
+
 `hglob run` joue une partie sans écran, à partir d'une graine, d'un nombre de ticks et d'actions, et donne l'état final et son hash.
 
 `hglob dev` ouvre un jeu dans le navigateur pour le créer. Par défaut, seule la machine qui le lance y accède ; une option de cette machine, choisie une fois pour tous les jeux, l'ouvre à tous ses réseaux, VPN compris. La commande donne un lien par réseau, qui reste le même d'un lancement à l'autre, et le jeu refuse tout accès sans un de ces liens.

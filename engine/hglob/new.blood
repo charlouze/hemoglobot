@@ -1,0 +1,75 @@
+/// `hglob new` : un jeu neuf, copié du squelette.
+namespace hglob
+
+/// Les fichiers du squelette qu'un jeu neuf reçoit.
+priv const TEMPLATE_FILES: [str; 4] = ["package.blood", "main.blood", "game.blood", "reglages.toml"]
+/// Le nom que porte le squelette, que chaque fichier remplace par celui du jeu.
+priv const TEMPLATE_NAME: str = "starter"
+priv const NAME_MAX: u64 = 32
+
+/// Des minuscules, des chiffres et `_`, qui commencent par une lettre : un nom de paquet et d'espace de noms.
+priv fn valid_name(name: str) -> bool {
+    if name.is_empty() || name.len() > NAME_MAX { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let letter = c >= 'a' && c <= 'z'
+        if !letter && (i == 0 || !((c >= '0' && c <= '9') || c == '_')) { return false }
+    }
+    // Les périphériques numérotés de Windows, `com0` à `com9` et `lpt0` à `lpt9`, que Blood refuse.
+    if name.len() == 4 && (name.starts_with("com") || name.starts_with("lpt")) && name.byte(3) >= '0' && name.byte(3) <= '9' { return false }
+    // Les mots réservés de Blood, puis `std` et les autres périphériques de Windows.
+    match name {
+        "if" | "else" | "for" | "while" | "loop" | "match" | "let" | "fn" | "priv" | "namespace" | "struct" | "enum" | "const"
+        | "return" | "break" | "continue" | "true" | "false" | "self" | "mut" | "move" | "test" | "requires" | "ensures" | "region" => false
+        "std" | "con" | "prn" | "aux" | "nul" => false
+        _ => true
+    }
+}
+
+@derive(std.Json)
+priv struct Created {
+    game: str
+}
+
+priv fn create(name: str, json: bool) -> sim.Reply needs { std.sys.Fs } {
+    if !valid_name(name) {
+        return sim.error_reply("invalid_name", "nom refusé : $name. Attendu : au plus $NAME_MAX minuscules, chiffres ou _, une lettre d'abord, hors mots réservés de Blood.", json)
+    }
+    let dir = "games/$name"
+    let taken = sim.error_reply("name_taken", "nom déjà pris : $name", json)
+    // Les paquets du Moteur et ceux qu'il emploie.
+    if name is "sim" | "page" | "hglob" | "starter" | "toml" | "http" | "tls" | "html" | "schedule" { return taken }
+    let unreadable_template = sim.error_reply("unreadable_template", "squelette illisible : lancez `hglob new` depuis la racine du dépôt d'Hemoglobot.", json)
+    // Tout lire avant d'écrire : un squelette absent ne laisse rien derrière lui.
+    let files: Vec<(str, str)> = []
+    for file in TEMPLATE_FILES {
+        let text = std.sys.Fs.read_text("template/$file") catch {
+            std.sys.IoError { .. } => return unreadable_template,
+            std.Malformed { .. } => return unreadable_template,
+        }
+        files.push((file.clone(), text.replace(TEMPLATE_NAME, name)))
+    }
+    let failed = sim.error_reply("write_failed", "impossible d'écrire le jeu dans $dir", json)
+    std.sys.Fs.make_dir_all("games") catch { std.sys.IoError { .. } => return failed }
+    // La création du dossier réserve le nom : elle échoue s'il existe.
+    std.sys.Fs.create_dir(dir) catch {
+        std.sys.IoError { .. } => {
+            let exists = std.sys.Fs.exists(dir) catch { std.sys.IoError { .. } => false }
+            return if exists { taken } else { failed }
+        }
+    }
+    for entry in files {
+        let (file, text) = entry.clone()
+        std.sys.Fs.write("$dir/$file", std.bytes.of_str(text)) catch {
+            _ => {
+                // Un jeu à moitié écrit casserait l'espace de travail et garderait le nom.
+                std.sys.Fs.remove_tree(dir) catch { std.sys.IoError { .. } => return failed }
+                return failed
+            }
+        }
+    }
+    if !json { return sim.Reply { code: 0, out: "jeu créé dans $dir\nPour le jouer : hglob dev $dir\n" } }
+    let out = std.json.encode(Created { game: dir })
+    out.push("\n")
+    sim.Reply { code: 0, out }
+}

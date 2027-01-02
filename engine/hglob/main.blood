@@ -1,7 +1,7 @@
 /// La commande `hglob`. Elle ne connaît aucun jeu : elle compile celui qu'on lui désigne et le lance.
 namespace hglob
 
-priv const USAGE: str = "usage : hglob run <dossier du jeu> --seed N --ticks N [--actions JSON] [--json], hglob build <dossier du jeu> [--json], ou hglob dev <dossier du jeu> [--json]"
+priv const USAGE: str = "usage : hglob new <nom> [--json], hglob run <dossier du jeu> --seed N --ticks N [--actions JSON] [--json], hglob build <dossier du jeu> [--json], ou hglob dev <dossier du jeu> [--json]"
 /// Le site publié d'un jeu, dans son dossier.
 priv const SITE: str = ".blood/hglob/site"
 
@@ -132,6 +132,11 @@ pub fn cli(args: Vec<str>) -> sim.Reply needs { std.sys.Clock, std.sys.Env, std.
     }
     if words.is_empty() { return sim.error_reply("missing_argument", USAGE.clone(), json) }
     let command = words[0].clone()
+    if command == "new" {
+        if words.len() < 2 { return sim.error_reply("missing_argument", "argument manquant : le nom du jeu. $USAGE", json) }
+        if words.len() > 2 { return sim.error_reply("unknown_argument", "argument inconnu : ${words[2]}. $USAGE", json) }
+        return create(words[1], json)
+    }
     if command != "run" && command != "build" && command != "dev" { return sim.error_reply("unknown_command", "commande inconnue : $command", json) }
     if words.len() < 2 || words[1].starts_with("--") {
         return sim.error_reply("missing_argument", "argument manquant : le dossier du jeu. $USAGE", json)
