@@ -1,0 +1,6 @@
+Package {
+    name: "leuko"
+    entry: "leuko.main"
+    caps: [.Env, .Stdio]
+    deps: [Dep { name: "sim", caps: [] }]
+}

@@ -1,0 +1,64 @@
+/// La commande `hglob`. Elle ne connaît aucun jeu : elle compile celui qu'on lui désigne et le lance.
+namespace hglob
+
+priv const USAGE: str = "usage : hglob run <dossier du jeu> --seed N --ticks N [--actions JSON] [--json]"
+
+/// Compile le programme natif du jeu et lui passe les arguments de `run`.
+priv fn run_game(dir: str, args: Vec<str>, json: bool) -> sim.Reply needs { std.sys.Process } {
+    let binary = std.path.join(dir, ".blood/hglob/jeu")
+    let build = std.sys.command("blood")
+    build.args = ["build", "-o", ".blood/hglob/jeu"]
+    build.cwd = dir.clone()
+    let built = std.sys.Process.run_status(build) catch {
+        std.sys.IoError { .. } => return sim.error_reply("build_failed", "impossible de lancer blood : est-il installé et dans le PATH ?", json)
+    }
+    if built.status != (.Code { code: 0 }) {
+        return sim.error_reply("build_failed", "le jeu ne compile pas :\n${built.stdout}${built.stderr}", json)
+    }
+    // `/` en tête de chemin relatif : le programme se cherche depuis ici, pas dans le PATH.
+    let run = std.sys.command(if binary.starts_with("/") { binary.clone() } else { "./$binary" })
+    run.args = args.clone()
+    let ran = std.sys.Process.run_status(run) catch {
+        std.sys.IoError { .. } => return sim.error_reply("game_crashed", "le programme du jeu ne se lance pas", json)
+    }
+    relay(ran.status, ran.stdout, ran.stderr, json)
+}
+
+/// Le programme d'un jeu répond lui-même avec le code 0 ou 1 ; toute autre fin est un plantage.
+priv fn relay(status: std.sys.Exit, stdout: str, stderr: str, json: bool) -> sim.Reply {
+    let code: u8 = match status {
+        .Code { code } => code
+        .Signal { .. } | .Unknown => 255
+    }
+    if code > 1 { return sim.error_reply("game_crashed", "le jeu s'est arrêté :\n$stderr", json) }
+    sim.Reply { code, out: stdout.clone() }
+}
+
+pub fn cli(args: Vec<str>) -> sim.Reply needs { std.sys.Fs, std.sys.Process } {
+    let json = args.contains("--json")
+    let words: Vec<str> = []
+    for arg in args {
+        if arg != "--json" { words.push(arg.clone()) }
+    }
+    if words.is_empty() { return sim.error_reply("missing_argument", USAGE.clone(), json) }
+    let command = words[0].clone()
+    if command != "run" { return sim.error_reply("unknown_command", "commande inconnue : $command", json) }
+    if words.len() < 2 || words[1].starts_with("--") {
+        return sim.error_reply("missing_argument", "argument manquant : le dossier du jeu. $USAGE", json)
+    }
+    let dir = words[1].clone()
+    let exists = std.sys.Fs.exists(std.path.join(dir, "package.blood")) catch { std.sys.IoError { .. } => false }
+    if !exists { return sim.error_reply("unknown_game", "jeu inconnu : $dir", json) }
+    let rest: Vec<str> = []
+    if json { rest.push("--json") }
+    for i in 2..words.len() { rest.push(words[i].clone()) }
+    run_game(dir, rest, json)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let reply = cli(std.os.args())
+        std.sys.Stdio.write_out(std.bytes.of_str(reply.out)) catch { std.sys.IoError { .. } => return 1 }
+        reply.code
+    }
+}

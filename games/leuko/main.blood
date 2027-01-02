@@ -1,0 +1,9 @@
+namespace leuko
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let reply = sim.headless(LeukoGame {}, std.os.args())
+        std.sys.Stdio.write_out(std.bytes.of_str(reply.out)) catch { std.sys.IoError { .. } => return 1 }
+        reply.code
+    }
+}

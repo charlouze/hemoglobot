@@ -1,0 +1,84 @@
+namespace sim
+
+/// Jeu de test : un curseur qui suit les actions, et un objet créé à chaque tick dans un tableau plein à deux.
+@derive(Copy)
+struct Probe {}
+
+@derive(std.Json)
+struct ProbeState {
+    x: i32
+    born: Pool<Event>
+}
+
+impl Game<ProbeState> for Probe {
+    fn settings(game: Probe) -> Vec<Setting> {
+        [Setting { path: "sonde.pas", kind: .Int, min: 1, max: 9, default: 3 }]
+    }
+    fn start(game: Probe, settings: Settings, mut events: Events) -> ProbeState {
+        let _ = events.emit("debut", .Start)
+        ProbeState { x: 0, born: Pool.new(2) }
+    }
+    fn step(game: Probe, mut state: ProbeState, action: Action, settings: Settings, mut events: Events) {
+        state.x += action.x / ONE * settings.get("sonde.pas")
+        if !state.born.is_full() {
+            let born = events.emit("naissance", .Action { tick: events.tick })
+            let _ = state.born.insert(born)
+        }
+    }
+    fn objects(game: Probe, state: ProbeState) -> Vec<GameObject> { [] }
+}
+
+test "a game that picks no frequency runs at 60 ticks per second" {
+    assert Probe {}.ticks_per_second() == 60
+}
+
+test "a playthrough advances tick by tick with the declared settings" {
+    let p = start(Probe {}, 7)
+    assert p.events.len() == 1
+    advance(Probe {}, mut p, Action { x: ONE, y: 0 })
+    advance(Probe {}, mut p, Action { x: ONE, y: 0 })
+    assert p.tick == 2
+    assert p.state.x == 6
+    assert p.events.len() == 1
+    assert p.events[0].tick == 2
+}
+
+test "the same seed and actions give the same hash, another seed does not" {
+    let a = start(Probe {}, 7)
+    let b = start(Probe {}, 7)
+    let c = start(Probe {}, 8)
+    for _ in 0..5 {
+        advance(Probe {}, mut a, Action { x: 0, y: 0 })
+        advance(Probe {}, mut b, Action { x: 0, y: 0 })
+        advance(Probe {}, mut c, Action { x: 0, y: 0 })
+    }
+    assert hash(a) == hash(b)
+    assert hash(a) != hash(c)
+}
+
+test "a full pool refuses the new item and reuses a freed slot" {
+    let p: Pool<u64> = Pool.new(2)
+    assert p.insert(1)
+    assert p.insert(2)
+    assert !p.insert(3)
+    assert p.slots[0] == .Some(1)
+    assert p.slots[1] == .Some(2)
+    p.slots[0] = .None
+    assert p.insert(4)
+    assert p.slots[0] == .Some(4)
+}
+
+@derive(Copy)
+struct SlowProbe {}
+
+impl Game<u64> for SlowProbe {
+    fn ticks_per_second(game: SlowProbe) -> u32 { 30 }
+    fn settings(game: SlowProbe) -> Vec<Setting> { [] }
+    fn start(game: SlowProbe, settings: Settings, mut events: Events) -> u64 { 0 }
+    fn step(game: SlowProbe, mut state: u64, action: Action, settings: Settings, mut events: Events) {}
+    fn objects(game: SlowProbe, state: u64) -> Vec<GameObject> { [] }
+}
+
+test "a game picks its own frequency" {
+    assert SlowProbe {}.ticks_per_second() == 30
+}

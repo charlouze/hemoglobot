@@ -1,0 +1,176 @@
+/// Jouer une partie sans écran : des arguments en texte, une réponse en texte.
+namespace sim
+
+pub struct Reply {
+    pub code: u8
+    pub out: str
+}
+
+/// Des actions tenues pendant `ticks` ticks, en unités du jeu.
+@derive(Copy, std.Json)
+priv struct Hold {
+    ticks: u64
+    x: f64
+    y: f64
+}
+
+@derive(std.Json)
+priv struct Failure {
+    code: str
+    message: str
+}
+
+@derive(std.Json)
+priv struct FailureReport {
+    error: Failure
+}
+
+@derive(std.Json)
+priv struct ObjectReport {
+    name: str
+    x: f64
+    y: f64
+    settings: Vec<str>
+    created_by: Event
+}
+
+@derive(std.Json)
+priv struct RunReport {
+    ticks: u64
+    ticks_per_second: u32
+    seed: u64
+    hash: str
+    objects: Vec<ObjectReport>
+}
+
+/// La réponse d'erreur de toute commande ; `code` est stable, `message` est pour l'humain.
+pub fn error_reply(code: str, message: str, json: bool) -> Reply {
+    let out = if json {
+        let report = FailureReport { error: Failure { code: code.clone(), message: message.clone() } }
+        std.json.encode(report)
+    } else {
+        "erreur : $message"
+    }
+    out.push("\n")
+    Reply { code: 1, out }
+}
+
+priv fn hex(value: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for i in 0..16 {
+        let at = (value >> ((15 - i) * 4).to_u32()) & 15
+        out.push(digits[at..at + 1])
+    }
+    out
+}
+
+priv fn units(value: i32) -> f64 { value.to_f64() / ONE.to_f64() }
+
+priv fn to_fixed(value: f64) -> Option<i32> {
+    if value >= -32767.0 && value <= 32767.0 { .Some((value * ONE.to_f64()).to_i64().to_i32()) } else { .None }
+}
+
+priv struct Options {
+    seed: u64
+    ticks: u64
+    holds: Vec<Hold>
+    json: bool
+}
+
+priv fn parse(args: Vec<str>, json: bool) -> Result<Options, Reply> {
+    let seed: Option<u64> = .None
+    let ticks: Option<u64> = .None
+    let holds: Vec<Hold> = []
+    let i: u64 = 0
+    loop {
+        if i >= args.len() { break }
+        let name = args[i].clone()
+        if name == "--json" {
+            i += 1
+            continue
+        }
+        if name != "--seed" && name != "--ticks" && name != "--actions" {
+            return .Err(error_reply("unknown_argument", "argument inconnu : $name", json))
+        }
+        if i + 1 >= args.len() || args[i + 1].starts_with("--") {
+            return .Err(error_reply("missing_argument", "valeur manquante pour $name", json))
+        }
+        let value = args[i + 1].clone()
+        i += 2
+        if name == "--actions" {
+            holds = std.json.decode<Vec<Hold>>(value) catch {
+                std.json.Bad { .. } => return .Err(error_reply("invalid_action", "actions illisibles, attendu : [{\"ticks\":60,\"x\":-1,\"y\":0}]", json))
+            }
+            continue
+        }
+        let number = std.num.parse_u64(value) catch {
+            _ => return .Err(error_reply("invalid_argument", "$name attend un entier positif ou nul, reçu : $value", json))
+        }
+        if name == "--seed" { seed = .Some(number) } else { ticks = .Some(number) }
+    }
+    let .Some(seed) = seed else { return .Err(error_reply("missing_argument", "argument manquant : --seed", json)) }
+    let .Some(ticks) = ticks else { return .Err(error_reply("missing_argument", "argument manquant : --ticks", json)) }
+    .Ok(Options { seed, ticks, holds, json })
+}
+
+priv fn play<S: std.Json + std.Storable, G: Game<S>>(game: G, options: Options) -> Reply {
+    let actions: Vec<Action> = []
+    for hold in options.holds {
+        let x = to_fixed(hold.x)
+        let y = to_fixed(hold.y)
+        if x.is_none() || y.is_none() {
+            return error_reply("invalid_action", "x et y vont de -32767 à 32767", options.json)
+        }
+        actions.push(Action { x: x ?? 0, y: y ?? 0 })
+    }
+    let playthrough = start(game, options.seed)
+    let hold_index: u64 = 0
+    let ticks_held: u64 = 0
+    for _ in 0..options.ticks {
+        loop {
+            if hold_index >= options.holds.len() || ticks_held < options.holds[hold_index].ticks { break }
+            hold_index += 1
+            ticks_held = 0
+        }
+        let action = if hold_index < actions.len() { actions[hold_index] } else { Action { x: 0, y: 0 } }
+        advance(game, mut playthrough, action)
+        ticks_held += 1
+    }
+    let objects: Vec<ObjectReport> = []
+    for object in game.objects(playthrough.state) {
+        objects.push(ObjectReport {
+            name: object.name.clone(),
+            x: units(object.x),
+            y: units(object.y),
+            settings: object.settings.clone(),
+            created_by: object.created_by.clone(),
+        })
+    }
+    let report = RunReport {
+        ticks: playthrough.tick,
+        ticks_per_second: game.ticks_per_second(),
+        seed: options.seed,
+        hash: hex(hash(playthrough)),
+        objects,
+    }
+    if options.json {
+        let out = std.json.encode(report)
+        out.push("\n")
+        return Reply { code: 0, out }
+    }
+    let out = "ticks ${report.ticks} (${report.ticks_per_second} par seconde), graine ${report.seed}\nhash ${report.hash}\n"
+    for object in report.objects {
+        out.push("${object.name} x=${object.x} y=${object.y}\n")
+    }
+    Reply { code: 0, out }
+}
+
+/// La commande `run` d'un jeu : `--seed N --ticks N [--actions JSON] [--json]`.
+pub fn headless<S: std.Json + std.Storable, G: Game<S>>(game: G, args: Vec<str>) -> Reply {
+    let json = args.contains("--json")
+    match parse(args, json) {
+        .Ok(options) => play(game, options)
+        .Err(reply) => reply
+    }
+}

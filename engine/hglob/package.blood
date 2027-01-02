@@ -1,0 +1,6 @@
+Package {
+    name: "hglob"
+    entry: "hglob.main"
+    caps: [.Env, .Fs, .Process, .Stdio]
+    deps: [Dep { name: "sim" }]
+}

@@ -1,0 +1,17 @@
+# Moteur
+
+## Boundary
+
+Le Moteur couvre ce que tous les jeux partagent : la création d'un jeu, la partie, les réglages, la boucle « montrer, dire, choisir », l'exécution sans écran et la construction du jeu publié. Il laisse à chaque jeu ses règles, ses objets et la liste de ses réglages. Il parle à deux systèmes externes : un navigateur et un agent qui lance des commandes.
+
+## Commandes
+
+Toute commande `hglob` donne avec `--json` une sortie qu'un programme peut lire, erreurs comprises.
+
+`hglob run` joue une partie sans écran, à partir d'une graine, d'un nombre de ticks et d'actions, et donne l'état final et son hash.
+
+## Partie
+
+Une partie avance par ticks de durée fixe. Chaque jeu choisit leur fréquence, 60 par seconde par défaut, et elle ne change pas pendant la partie.
+
+Chaque objet donne son nom, les réglages qui le gouvernent et l'événement qui l'a créé. Chaque événement donne sa cause : un autre événement, une action ou le début de la partie.

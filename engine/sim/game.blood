@@ -1,0 +1,117 @@
+/// Le contrat qu'un jeu remplit, et les briques du Moteur qu'il emploie.
+namespace sim
+
+/// Un en virgule fixe 16.16 : positions, vitesses et réglages décimaux.
+pub const ONE: i32 = 65536
+
+/// Ce que le joueur commande pendant un tick : un déplacement, en virgule fixe.
+@derive(Copy, std.Json)
+pub struct Action {
+    pub x: i32
+    pub y: i32
+}
+
+@derive(Copy)
+pub enum Setting.Kind {
+    Int
+    Decimal
+}
+
+/// La déclaration d'un réglage. `min`, `max` et `default` sont en virgule fixe pour un `Decimal`.
+pub struct Setting {
+    pub path: str
+    pub kind: Setting.Kind
+    pub min: i32
+    pub max: i32
+    pub default: i32
+}
+
+@derive(std.Json)
+pub struct Settings {
+    pub values: Map<str, i32>
+}
+
+/// La valeur d'un réglage déclaré. Un chemin non déclaré est une erreur du jeu et arrête tout.
+pub fn Settings.get(settings: Settings, path: str) -> i32 {
+    let value = settings.values.lookup(path)
+    assert value.is_some()
+    value ?? 0
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum Cause {
+    Start
+    Action { tick: u64 }
+    Event { id: u64 }
+}
+
+@derive(std.Json)
+pub struct Event {
+    pub id: u64
+    pub tick: u64
+    pub kind: str
+    pub cause: Cause
+}
+
+/// Les événements du tick en cours, que le jeu émet.
+pub struct Events {
+    pub tick: u64
+    pub next_id: u64
+    pub list: Vec<Event>
+}
+
+pub fn Events.emit(mut events: Events, kind: str, cause: Cause) -> Event {
+    let event = Event { id: events.next_id, tick: events.tick, kind: kind.clone(), cause }
+    events.next_id += 1
+    events.list.push(event.clone())
+    event
+}
+
+/// Un objet de la partie, tel que l'humain peut le désigner.
+@derive(std.Json)
+pub struct GameObject {
+    pub name: str
+    pub x: i32
+    pub y: i32
+    pub settings: Vec<str>
+    pub created_by: Event
+}
+
+/// Un tableau à capacité fixe, parcouru dans l'ordre de ses places.
+@derive(std.Json)
+pub struct Pool<T> {
+    pub slots: Vec<Option<T>>
+}
+
+pub fn Pool.new<T>(capacity: u64) -> Pool<T> {
+    let slots: Vec<Option<T>> = []
+    for _ in 0..capacity { slots.push(.None) }
+    Pool { slots }
+}
+
+pub fn Pool.is_full<T>(pool: Pool<T>) -> bool {
+    for i in 0..pool.slots.len() {
+        if pool.slots[i].is_none() { return false }
+    }
+    true
+}
+
+/// Prend la première place libre. Un tableau plein refuse le nouvel élément et rend `false`.
+pub fn Pool.insert<T>(mut pool: Pool<T>, move item: T) -> bool {
+    for i in 0..pool.slots.len() {
+        if pool.slots[i].is_none() {
+            pool.slots[i] = .Some(item)
+            return true
+        }
+    }
+    false
+}
+
+/// Un jeu : ses règles, ses objets et ses réglages. `step` n'a ni horloge, ni disque, ni réseau.
+pub trait Game<S> {
+    fn ticks_per_second(game: Self) -> u32 { 60 }
+    fn settings(game: Self) -> Vec<Setting>
+    fn start(game: Self, settings: Settings, mut events: Events) -> S
+    fn step(game: Self, mut state: S, action: Action, settings: Settings, mut events: Events)
+    fn objects(game: Self, state: S) -> Vec<GameObject>
+}

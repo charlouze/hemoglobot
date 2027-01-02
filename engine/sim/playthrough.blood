@@ -1,0 +1,38 @@
+namespace sim
+
+/// Un déroulement d'un jeu, d'une graine à sa fin.
+@derive(std.Json)
+pub struct Playthrough<S> {
+    pub seed: u64
+    pub tick: u64
+    pub next_event_id: u64
+    pub settings: Settings
+    pub state: S
+    /// Les événements du dernier tick, ou du début de la partie.
+    pub events: Vec<Event>
+}
+
+pub fn start<S, G: Game<S>>(game: G, seed: u64) -> Playthrough<S> {
+    let values: Map<str, i32> = Map.new()
+    for setting in game.settings() { values.insert(setting.path.clone(), setting.default) }
+    let settings = Settings { values }
+    let events = Events { tick: 0, next_id: 0, list: [] }
+    let state = game.start(settings, mut events)
+    Playthrough { seed, tick: 0, next_event_id: events.next_id, settings, state, events: events.list.clone() }
+}
+
+pub fn advance<S, G: Game<S>>(game: G, mut playthrough: Playthrough<S>, action: Action) {
+    playthrough.tick += 1
+    let events = Events { tick: playthrough.tick, next_id: playthrough.next_event_id, list: [] }
+    game.step(mut playthrough.state, action, playthrough.settings, mut events)
+    playthrough.next_event_id = events.next_id
+    playthrough.events = events.list.clone()
+}
+
+/// L'empreinte de tout ce que contient la partie, la même sur toute machine (FNV-1a de son JSON).
+pub fn hash<S: std.Json>(playthrough: Playthrough<S>) -> u64 {
+    let text = std.json.encode(playthrough)
+    let h: u64 = 14695981039346656037
+    for i in 0..text.len() { h = (h ^ text.byte(i).to_u64()).wrapping_mul(1099511628211) }
+    h
+}

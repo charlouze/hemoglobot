@@ -1,0 +1,92 @@
+/// Le jeu d'essai : un globule blanc remonte une artère.
+namespace leuko
+
+pub const WIDTH: i32 = 360 * sim.ONE
+pub const HEIGHT: i32 = 640 * sim.ONE
+/// Demi-largeur de Leuko : il reste entier à l'écran.
+pub const RADIUS: i32 = 16 * sim.ONE
+pub const SHOT_CAPACITY: u64 = 64
+
+@derive(Copy)
+pub struct LeukoGame {}
+
+@derive(std.Json)
+pub struct Leuko {
+    pub x: i32
+    pub y: i32
+    pub ticks_since_shot: i32
+    pub created_by: sim.Event
+}
+
+@derive(std.Json)
+pub struct Shot {
+    pub x: i32
+    pub y: i32
+    pub created_by: sim.Event
+}
+
+@derive(std.Json)
+pub struct LeukoState {
+    pub leuko: Leuko
+    pub shots: sim.Pool<Shot>
+}
+
+/// Un déplacement borné par la vitesse, dans l'écran.
+priv fn move_within(from: i32, by: i32, speed: i32, end: i32) -> i32 {
+    std.num.clamp(from + std.num.clamp(by, -speed, speed), RADIUS, end - RADIUS)
+}
+
+impl sim.Game<LeukoState> for LeukoGame {
+    fn settings(game: LeukoGame) -> Vec<sim.Setting> {
+        [
+            sim.Setting { path: "leuko.vitesse", kind: .Decimal, min: sim.ONE / 2, max: 20 * sim.ONE, default: 5 * sim.ONE }
+            sim.Setting { path: "leuko.cadence", kind: .Int, min: 1, max: 600, default: 8 }
+            sim.Setting { path: "tir.vitesse", kind: .Decimal, min: sim.ONE, max: 40 * sim.ONE, default: 10 * sim.ONE }
+        ]
+    }
+
+    fn start(game: LeukoGame, settings: sim.Settings, mut events: sim.Events) -> LeukoState {
+        let created_by = events.emit("arrivée", .Start)
+        let leuko = Leuko { x: 180 * sim.ONE, y: 560 * sim.ONE, ticks_since_shot: 0, created_by }
+        LeukoState { leuko, shots: sim.Pool.new(SHOT_CAPACITY) }
+    }
+
+    fn step(game: LeukoGame, mut state: LeukoState, action: sim.Action, settings: sim.Settings, mut events: sim.Events) {
+        let shot_speed = settings.get("tir.vitesse")
+        for i in 0..state.shots.slots.len() {
+            let .Some(shot) = state.shots.slots[i] else { continue }
+            let y = shot.y - shot_speed
+            state.shots.slots[i] = if y < 0 { .None } else { .Some(Shot { x: shot.x, y, created_by: shot.created_by.clone() }) }
+        }
+        let speed = settings.get("leuko.vitesse")
+        state.leuko.x = move_within(state.leuko.x, action.x, speed, WIDTH)
+        state.leuko.y = move_within(state.leuko.y, action.y, speed, HEIGHT)
+        state.leuko.ticks_since_shot += 1
+        if state.leuko.ticks_since_shot < settings.get("leuko.cadence") { return }
+        state.leuko.ticks_since_shot = 0
+        if state.shots.is_full() { return }
+        let created_by = events.emit("tir", .Event { id: state.leuko.created_by.id })
+        let _ = state.shots.insert(Shot { x: state.leuko.x, y: state.leuko.y - RADIUS, created_by })
+    }
+
+    fn objects(game: LeukoGame, state: LeukoState) -> Vec<sim.GameObject> {
+        let objects = [sim.GameObject {
+            name: "Leuko",
+            x: state.leuko.x,
+            y: state.leuko.y,
+            settings: ["leuko.vitesse", "leuko.cadence"],
+            created_by: state.leuko.created_by.clone(),
+        }]
+        for i in 0..state.shots.slots.len() {
+            let .Some(shot) = state.shots.slots[i] else { continue }
+            objects.push(sim.GameObject {
+                name: "tir",
+                x: shot.x,
+                y: shot.y,
+                settings: ["tir.vitesse"],
+                created_by: shot.created_by.clone(),
+            })
+        }
+        objects
+    }
+}

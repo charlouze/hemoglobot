@@ -1,0 +1,29 @@
+namespace hglob
+
+fn call(line: str) -> sim.Reply needs { std.sys.Fs, std.sys.Process } {
+    let args: Vec<str> = []
+    for word in line.split(" ") { args.push(word.clone()) }
+    cli(args)
+}
+
+test "a missing or unknown command or game is an error a program can read" {
+    provide { std.sys.Host } {
+        assert call("--json").out.contains("\"code\":\"missing_argument\"")
+        assert call("walk --json").out.contains("\"code\":\"unknown_command\"")
+        assert call("run --json").out.contains("\"code\":\"missing_argument\"")
+        assert call("run --seed 1 --json").out.contains("\"code\":\"missing_argument\"")
+        assert call("run nowhere --seed 1 --json").out == "{\"error\":{\"code\":\"unknown_game\",\"message\":\"jeu inconnu : nowhere\"}}\n"
+        assert call("run nowhere").out == "erreur : jeu inconnu : nowhere\n"
+        assert call("run nowhere").code == 1
+    }
+}
+
+test "a game that crashes is an error a program can read, never an empty reply" {
+    let reply = relay(.Code { code: 101 }, "", "assertion failed", true)
+    assert reply.code == 1
+    assert reply.out.contains("\"code\":\"game_crashed\"")
+    assert reply.out.contains("assertion failed")
+    assert relay(.Signal { number: 9 }, "", "", true).out.contains("\"code\":\"game_crashed\"")
+    let own = relay(.Code { code: 1 }, "erreur : argument manquant : --seed\n", "", false)
+    assert own.code == 1 && own.out == "erreur : argument manquant : --seed\n"
+}
